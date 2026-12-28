@@ -54,15 +54,34 @@ interface Pending {
   raw: RawEvent<'console'>;
 }
 
+export interface ConsoleOptions {
+  /** Current origin of the cross-site iframe; omitted for the main page. */
+  frame?: () => string | undefined;
+  /**
+   * Drop messages whose CDP timestamp is older than this epoch ms and stamp
+   * emitted events with the CDP timestamp as `at`. Used for cross-site frames
+   * to discard replayed history from `Runtime.enable` / `Log.enable`.
+   */
+  minTimestamp?: () => number;
+  /** Drop messages arriving while recording is paused (so nothing enters the repeat buffer). */
+  isPaused?: () => boolean;
+}
+
 export class ConsoleCapturer {
   private readonly emit: (raw: RawEvent) => void;
   private readonly getSettings: () => CaptureSettings;
+  private readonly options: ConsoleOptions;
   private pending: Pending | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(emit: (raw: RawEvent) => void, getSettings: () => CaptureSettings) {
+  constructor(
+    emit: (raw: RawEvent) => void,
+    getSettings: () => CaptureSettings,
+    options: ConsoleOptions = {},
+  ) {
     this.emit = emit;
     this.getSettings = getSettings;
+    this.options = options;
   }
 
   /** Route a `Runtime.*` / `Log.*` CDP event. Unknown methods are ignored. */
@@ -99,6 +118,10 @@ export class ConsoleCapturer {
     tabId: number,
     params: Record<string, unknown>,
   ): void {
+    if (this.options.isPaused?.()) return;
+    const at = this.acceptTimestamp(params['timestamp']);
+    if (at === null) return;
+
     const level = mapConsoleType(params['type']);
     const args = Array.isArray(params['args'])
       ? (params['args'] as RemoteObjectLike[])
@@ -110,8 +133,10 @@ export class ConsoleCapturer {
     const payload: ConsolePayload = { level, text };
     if (argStrings.length > 0) payload.args = argStrings;
     if (source !== undefined) payload.source = source;
+    const frame = this.options.frame?.();
+    if (frame) payload.frame = frame;
 
-    this.pushConsole(tabId, payload);
+    this.pushConsole(tabId, payload, at);
   }
 
   // --------------------------------------------------------------------------
@@ -122,6 +147,10 @@ export class ConsoleCapturer {
     tabId: number,
     params: Record<string, unknown>,
   ): void {
+    if (this.options.isPaused?.()) return;
+    const at = this.acceptTimestamp(params['timestamp']);
+    if (at === null) return;
+
     const details =
       (params['exceptionDetails'] as Record<string, unknown> | undefined) ?? {};
     const exception = details['exception'] as RemoteObjectLike | undefined;
@@ -149,10 +178,12 @@ export class ConsoleCapturer {
 
     const payload: ErrorPayload = { origin: 'exception', message };
     if (stack !== undefined) payload.stack = capText(stack);
+    const frame = this.options.frame?.();
+    if (frame) payload.frame = frame;
 
     // Preserve ordering: flush any pending console before the error.
     this.flush();
-    this.emit(this.raw('error', tabId, payload));
+    this.emit(this.raw('error', tabId, payload, at));
   }
 
   // --------------------------------------------------------------------------
@@ -163,7 +194,11 @@ export class ConsoleCapturer {
     tabId: number,
     params: Record<string, unknown>,
   ): void {
+    if (this.options.isPaused?.()) return;
     const entry = (params['entry'] as Record<string, unknown> | undefined) ?? {};
+    const at = this.acceptTimestamp(entry['timestamp']);
+    if (at === null) return;
+
     const level = typeof entry['level'] === 'string' ? (entry['level'] as string) : '';
     const rawText = typeof entry['text'] === 'string' ? (entry['text'] as string) : '';
     const url = typeof entry['url'] === 'string' ? (entry['url'] as string) : undefined;
@@ -182,20 +217,23 @@ export class ConsoleCapturer {
           ? `${this.redactUrl(url)}:${lineNumber}`
           : this.redactUrl(url)
         : sourceFromStack(stackTrace, (url) => this.redactUrl(url));
+    const frame = this.options.frame?.();
 
     if (level === 'error') {
       const payload: ErrorPayload = { origin: 'log', message: text };
       const stack = formatStack(stackTrace, (url) => this.redactUrl(url));
       if (stack !== undefined) payload.stack = capText(stack);
+      if (frame) payload.frame = frame;
       this.flush();
-      this.emit(this.raw('error', tabId, payload));
+      this.emit(this.raw('error', tabId, payload, at));
       return;
     }
 
     const payload: ConsolePayload = { level: mapLogLevel(level), text };
     if (args.length > 0) payload.args = args;
     if (source !== undefined) payload.source = source;
-    this.pushConsole(tabId, payload);
+    if (frame) payload.frame = frame;
+    this.pushConsole(tabId, payload, at);
   }
 
   // --------------------------------------------------------------------------
@@ -203,9 +241,9 @@ export class ConsoleCapturer {
   // --------------------------------------------------------------------------
 
   /** Buffer a console event, coalescing consecutive duplicates. */
-  private pushConsole(tabId: number, payload: ConsolePayload): void {
-    // Equal text from another tab or call site is separate evidence, not a repeat.
-    const key = JSON.stringify([tabId, payload.source, payload.level, payload.text]);
+  private pushConsole(tabId: number, payload: ConsolePayload, at?: number): void {
+    // Equal text from another tab, frame, or call site is separate evidence, not a repeat.
+    const key = JSON.stringify([tabId, payload.frame, payload.source, payload.level, payload.text]);
 
     if (this.pending && this.pending.key === key) {
       // Duplicate within the quiet window: bump repeat, extend the window.
@@ -217,7 +255,7 @@ export class ConsoleCapturer {
 
     // Different message: flush the previous one, then start a new pending.
     this.flush();
-    this.pending = { key, raw: this.raw('console', tabId, payload) };
+    this.pending = { key, raw: this.raw('console', tabId, payload, at) };
     this.arm();
   }
 
@@ -231,7 +269,7 @@ export class ConsoleCapturer {
   }
 
   /** Emit the pending console event (if any) and clear the timer. */
-  private flush(): void {
+  flush(): void {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
@@ -243,12 +281,27 @@ export class ConsoleCapturer {
     }
   }
 
+  /**
+   * Returns `null` when a message should be dropped as replayed history, the
+   * epoch ms `at` timestamp when filtering is enabled, or `undefined` on the
+   * main page (unchanged behavior).
+   */
+  private acceptTimestamp(value: unknown): number | null | undefined {
+    if (!this.options.minTimestamp) return undefined;
+    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const ms = Math.round(value);
+    return ms < this.options.minTimestamp() ? null : ms;
+  }
+
   private raw<T extends 'console' | 'error'>(
     type: T,
     tabId: number,
     payload: RawEvent<T>['payload'],
+    at?: number,
   ): RawEvent<T> {
-    return { type, tabId, payload };
+    const raw: RawEvent<T> = { type, tabId, payload };
+    if (at !== undefined) raw.at = at;
+    return raw;
   }
 
   private redactText(text: string): string {

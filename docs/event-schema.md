@@ -186,7 +186,7 @@ bodies before emit.
 | Field            | Type                    | Meaning |
 | ---------------- | ----------------------- | ------- |
 | `requestId`      | `string`                | CDP request id, also the join key for `ErrorPayload.linkedRequestId`. |
-| `method`         | `string`                | HTTP method. Mutating methods (POST, PUT, DELETE, PATCH) score higher. |
+| `method`         | `string`                | HTTP method, or `'UNKNOWN'` for a `partial` frame request whose start was missed. Mutating methods (POST, PUT, DELETE, PATCH) score higher. |
 | `url`            | `string`                | Request URL. Query-param values may be redacted. |
 | `resourceType`   | `string` (optional)     | CDP resource type (`XHR`, `Fetch`, `Image`, `Font`, `Stylesheet`, and so on). `dropStaticAssets` uses it. |
 | `status`         | `number` (optional)     | Response status. A status of `>= 400` scores higher and is never dropped as a static asset. |
@@ -206,6 +206,8 @@ bodies before emit.
 | `wsFrames`       | `WsFrame[]` (optional)  | WebSocket frames, capped at about 100, each text capped at about 2 KB. |
 | `collapsed`      | `{ count: number; statuses: number[]; note?: string }` (optional) | The trimmer sets this when it folds repeated calls to the same endpoint into this representative request. |
 | `bodyShape`      | `{ request?: string; response?: string }` (optional) | The trimmer sets this when it reduces a body to a JSON shape summary. |
+| `frame`          | `string` (optional)     | Origin of the cross-site iframe (for example `https://pay.example.com`), or `'unknown'` when it has no `http`/`https` origin (such as a sandboxed iframe). For a request recovered from a replayed log entry, this is the first frame that reported it. Omitted for the main page. |
+| `partial`        | `true` (optional)       | True when a cross-site frame request started before the recorder joined the frame; its `method` is `'UNKNOWN'`, request headers and `timing` are unknown, `requestBody` is omitted, and `responseBody` is `{ present: false }`. |
 
 `NetBody` is `{ present, mime?, text?, truncated?, originalSize?, assetId?, base64? }`:
 - `present` is whether a body exists. It is false when the CDP body was evicted or when an unfinished response was recorded before `loadingFinished`/`loadingFailed` arrived.
@@ -235,6 +237,7 @@ bodies before emit.
 | `repeat`| `number` (optional)   | Count of collapsed consecutive duplicates (same level and text within 1000 ms). |
 | `stack` | `string` (optional)   | Stack trace, when present. |
 | `source`| `string` (optional)   | Origin as `url:line`, from the first stack frame. |
+| `frame` | `string` (optional)   | Origin of the cross-site iframe (for example `https://pay.example.com`), or `'unknown'` when it has no `http`/`https` origin (such as a sandboxed iframe). For a replayed log entry, this is the first frame that reported it. Omitted for the main page. |
 
 ### `error`
 `ErrorPayload` records an error surfaced from any source. It is protected, and the
@@ -247,6 +250,7 @@ renderer isolates these with a `⚠` prefix.
 | `origin`         | `'exception' \| 'console' \| 'network' \| 'log'` | Where it came from: an uncaught exception, `console.error`, a network failure, or an error-level `Log.entryAdded`. |
 | `linkedRequestId`| `string` (optional)                              | The `net-request` this error is tied to. Its captured body is preserved by trimming. |
 | `repeat` | `number` (optional) | Number of consecutive duplicate errors collapsed by the trimmer. |
+| `frame` | `string` (optional) | Origin of the cross-site iframe (for example `https://pay.example.com`), or `'unknown'` when it has no `http`/`https` origin (such as a sandboxed iframe). For a replayed log entry, this is the first frame that reported it. Omitted for the main page. |
 
 ---
 
@@ -374,8 +378,10 @@ renderer shows it as a prominent blockquote.
 
 ### `session-note`
 `SessionNotePayload` records a note the system makes about the session itself,
-covering rehydration, debugger detach, and info or warning messages. It is
-protected.
+covering rehydration, debugger detach, cross-site frame observation gaps
+(`Network.enable`, `Runtime.enable`, `Log.enable`, or `Target.setAutoAttach`
+failing, timing out, or closing early — capped at one warning per tab and
+origin and 10 per recording), and info or warning messages. It is protected.
 
 | Field  | Type                                          | Meaning |
 | ------ | --------------------------------------------- | ------- |
