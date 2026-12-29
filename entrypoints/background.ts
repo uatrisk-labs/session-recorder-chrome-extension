@@ -176,7 +176,6 @@ class Orchestrator {
   private current: Session | null = null;
   private sessionStartEpoch = 0;
   private paused = false;
-  private pausedAt: number | undefined;
   private frameMinTimestamp = 0;
   private micOn = false;
   private videoOn = false;
@@ -338,16 +337,11 @@ class Orchestrator {
 
     const type = raw.type;
     // While paused, drop capture events except explicit signals and net-request
-    // events whose response arrived before the pause began.
+    // events flushed for responses that arrived while unpaused.
     if (
       this.paused &&
       !ALLOWED_WHILE_PAUSED.has(type) &&
-      !(
-        type === 'net-request' &&
-        raw.at !== undefined &&
-        this.pausedAt !== undefined &&
-        raw.at < this.pausedAt
-      )
+      !(type === 'net-request' && raw.fromFlush === true)
     ) {
       return undefined;
     }
@@ -375,8 +369,8 @@ class Orchestrator {
     }
 
     // Live timeline.
-    this.feed.apply(event);
-    broadcast({ kind: 'event/tick', event, counts: session.counts });
+    this.feed.apply(event, false);
+    broadcast({ kind: 'event/tick', event, counts: session.counts, update: false });
 
     // Let the screenshot policy react to the just-recorded event, unless the
     // session is stopping or the target tab's debugger is already detached.
@@ -393,7 +387,7 @@ class Orchestrator {
   private updateFeedEvent(event: SessionEvent): void {
     // A transcript can finish after its recording stopped and another started.
     // It is saved with its own recording, but must not reach this timeline.
-    if (!this.feed.apply(event)) return;
+    if (!this.feed.apply(event, true)) return;
     // Re-broadcast so the live timeline reflects the change (for example a
     // voice segment whose transcript just finished). The store upserts by id.
     if (this.current) {
@@ -401,6 +395,7 @@ class Orchestrator {
         kind: 'event/tick',
         event,
         counts: this.current.counts,
+        update: true,
       });
     }
   }
@@ -457,7 +452,6 @@ class Orchestrator {
     this.lastStopped = null;
     this.sessionStartEpoch = now;
     this.paused = false;
-    this.pausedAt = undefined;
     this.frameMinTimestamp = now;
     this.micOn = false;
     this.videoOn = false;
@@ -711,7 +705,6 @@ class Orchestrator {
     this.lastStopped = session;
     this.writer = null;
     this.paused = false;
-    this.pausedAt = undefined;
     this.frameMinTimestamp = 0;
     this.micOn = false;
     this.videoOn = false;
@@ -742,12 +735,9 @@ class Orchestrator {
   private async pause(): Promise<{ ok: boolean }> {
     const session = this.current;
     if (!session) return { ok: false };
-    // Flush error responses still waiting on their timer before pausing so
-    // recordEvent accepts them; record when pause began so pre-pause responses
-    // can still be saved if the user stops without resuming.
+    // Flush error responses still waiting on their timer before pausing.
     this.network.flushPendingErrors();
     this.frames.flushPendingErrors();
-    this.pausedAt = Date.now();
     this.paused = true;
     await this.setPointing(false);
     session.status = 'paused';
@@ -767,7 +757,6 @@ class Orchestrator {
     const session = this.current;
     if (!session) return { ok: false };
     this.paused = false;
-    this.pausedAt = undefined;
     this.frameMinTimestamp = Date.now();
     this.frames.flushPausedWarnings();
     session.status = 'recording';
@@ -2138,7 +2127,6 @@ class Orchestrator {
       this.current = live;
       this.sessionStartEpoch = live.startedAt;
       this.paused = live.status === 'paused';
-      this.pausedAt = undefined;
       this.frameMinTimestamp = live.startedAt;
       this.micOn = false;
       // The offscreen doc survives SW restarts and may still be recording; its

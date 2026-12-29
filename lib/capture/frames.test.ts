@@ -1396,4 +1396,108 @@ describe('FrameCaptureManager', () => {
     ]);
     expect(frames.skippedRequestCount).toBe(0);
   });
+
+  // --- Pause handling with recordEvent-like emit filter ---
+
+  describe('pause filtering matching recordEvent (drop net-request while paused unless fromFlush)', () => {
+    let filteredEmitted: RawEvent[];
+    let filteredPaused: boolean;
+    let filteredFrames: FrameCaptureManager;
+
+    beforeEach(() => {
+      filteredEmitted = [];
+      filteredPaused = false;
+      filteredFrames = new FrameCaptureManager({
+        emit: (raw) => {
+          if (filteredPaused && raw.type === 'net-request' && raw.fromFlush !== true) return;
+          filteredEmitted.push(raw);
+        },
+        getSettings: () => settings,
+        sessionStart: () => minTs,
+        isPaused: () => filteredPaused,
+        minTimestamp: () => minTs,
+      });
+    });
+
+    afterEach(() => {
+      filteredFrames.reset();
+    });
+
+    const knownStarts = [true, false] as const;
+    const statuses = [200, 500] as const;
+    const missingExtras = [false, true] as const;
+    const timings = ['inside', 'before'] as const;
+    const pauseEndings = ['long pause', 'short pause', 'stop during pause'] as const;
+
+    for (const knownStart of knownStarts) {
+      for (const status of statuses) {
+        for (const missingExtraInfo of missingExtras) {
+          for (const timing of timings) {
+            for (const ending of pauseEndings) {
+              const label = `${knownStart ? 'known start' : 'no start'}, ${status}, ${missingExtraInfo ? 'missing ExtraInfo' : 'no ExtraInfo'}, ${timing} pause, ended by ${ending}`;
+              it(`${timing === 'inside' ? 'drops' : 'saves once'}: ${label}`, () => {
+                const reqId = `pause-${knownStart}-${status}-${missingExtraInfo}-${timing}-${ending}`;
+                const url = `https://pay.test/api/${encodeURIComponent(reqId)}`;
+                filteredFrames.attach(1, 's-pay', { type: 'iframe', url: 'https://pay.test/' });
+
+                if (timing === 'inside') filteredPaused = true;
+                if (knownStart) {
+                  filteredFrames.handleEvent(1, 's-pay', 'Network.requestWillBeSent', {
+                    requestId: reqId,
+                    request: { method: 'GET', url, headers: {} },
+                  });
+                }
+                filteredFrames.handleEvent(1, 's-pay', 'Network.responseReceived', {
+                  requestId: reqId,
+                  hasExtraInfo: missingExtraInfo,
+                  response: { url, status, headers: {} },
+                });
+                filteredFrames.handleEvent(1, 's-pay', 'Network.loadingFinished', {
+                  requestId: reqId,
+                });
+
+                if (timing === 'before') filteredPaused = true;
+
+                if (ending === 'long pause') {
+                  vi.advanceTimersByTime(10_000);
+                  if (timing === 'before') {
+                    expect(filteredEmitted.filter((e) => e.type === 'net-request')).toHaveLength(1);
+                  }
+                  filteredPaused = false;
+                  vi.advanceTimersByTime(10_000);
+                  filteredFrames.flushAll();
+                } else if (ending === 'short pause') {
+                  vi.advanceTimersByTime(1_000);
+                  filteredPaused = false;
+                  vi.advanceTimersByTime(10_000);
+                  filteredFrames.flushAll();
+                } else {
+                  filteredFrames.flushAll();
+                  if (timing === 'before') {
+                    expect(filteredEmitted.filter((e) => e.type === 'net-request')).toHaveLength(1);
+                  }
+                  vi.advanceTimersByTime(10_000);
+                }
+
+                const nets = filteredEmitted
+                  .filter((e) => e.type === 'net-request')
+                  .map((e) => e.payload as NetRequestPayload);
+                if (timing === 'inside') {
+                  expect(nets).toHaveLength(0);
+                } else {
+                  expect(nets).toHaveLength(1);
+                  expect(nets[0]).toMatchObject({
+                    requestId: reqId,
+                    url,
+                    status,
+                    frame: 'https://pay.test',
+                  });
+                }
+              });
+            }
+          }
+        }
+      }
+    }
+  });
 });

@@ -48,6 +48,7 @@ export interface RecoveryHttpSnapshot {
   failureReason?: string;
   frame?: string;
   at?: number;
+  receivedWhilePaused?: boolean;
 }
 
 export interface FrameRecoveryDeps {
@@ -197,6 +198,7 @@ export class FrameRequestRecovery {
     const prev = this.states.get(requestId);
     if (
       (prev && prev.kind !== 'partial' && prev.kind !== 'skipped-no-url') ||
+      (http.receivedWhilePaused && this.deps.isPaused()) ||
       this.deps.isDocumentRequest(tabId, requestId) ||
       (http.resourceType === 'Document' && http.loaderId === requestId) ||
       this.deps.isClaimedElsewhere(tabId, requestId)
@@ -371,7 +373,12 @@ export class FrameRequestRecovery {
     }
 
     try {
-      const raw: RawEvent<'net-request'> = { type: 'net-request', tabId: rec.tabId, payload };
+      const raw: RawEvent<'net-request'> = {
+        type: 'net-request',
+        tabId: rec.tabId,
+        payload,
+        fromFlush: true,
+      };
       if (rec.at !== undefined) raw.at = rec.at;
       this.deps.emit(raw);
     } catch {
