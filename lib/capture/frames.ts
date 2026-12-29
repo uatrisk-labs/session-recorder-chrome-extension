@@ -1,0 +1,120 @@
+/**
+ * Capture inside cross-site iframes. Chrome gives each of them its own debugger
+ * session, so each session gets its own network and console capturer.
+ *
+ * An iframe is never paused, so it can send requests before its session is
+ * ready. Chrome replays their errors through `Log.entryAdded`, with the URL.
+ */
+
+import type { CaptureSettings, RawEvent } from '@/lib/session/types';
+import { ConsoleCapturer } from './console';
+import { NetworkCapturer } from './network';
+
+export interface FrameDeps {
+  emit: (raw: RawEvent) => void;
+  getSettings: () => CaptureSettings;
+  sessionStart: () => number;
+  /** Epoch ms when recording last started or resumed; older replayed entries are dropped. */
+  since: () => number;
+}
+
+interface Frame {
+  network: NetworkCapturer;
+  console: ConsoleCapturer;
+  /** Requests whose start was seen; the rest would have no known method. */
+  started: Set<unknown>;
+}
+
+type Params = Record<string, unknown>;
+
+export class FrameCapture {
+  private readonly frames = new Map<string, Frame>();
+  private readonly seenLogs = new Set<string>();
+
+  constructor(private readonly deps: FrameDeps) {}
+
+  /**
+   * Remember a log entry and say whether it is new. Chrome replays an entry to
+   * every frame that shares a process, also when it belongs to the main page.
+   */
+  noteLog(tabId: number, params: Params): boolean {
+    const e = (params.entry ?? {}) as Params;
+    const key = JSON.stringify([tabId, e.networkRequestId, e.timestamp, e.url, e.text]);
+    if (this.seenLogs.has(key)) return false;
+    this.seenLogs.add(key);
+    return true;
+  }
+
+  /** Route an event from an iframe's debugger session. */
+  handle(tabId: number, sessionId: string, method: string, params: Params): void {
+    const frame = this.frames.get(sessionId) ?? this.add(sessionId);
+    if (method.startsWith('Network.')) {
+      this.handleNetwork(tabId, frame, method, params);
+      return;
+    }
+    if (method !== 'Log.entryAdded') {
+      if (Number(params.timestamp) >= this.deps.since()) frame.console.handle(tabId, method, params);
+      return;
+    }
+    const entry = (params.entry ?? {}) as Params;
+    if (!(Number(entry.timestamp) >= this.deps.since()) || !this.noteLog(tabId, params)) return;
+    // The text of a failed request ("... status of 500") does not name its URL.
+    const text = entry.networkRequestId && entry.url ? `${entry.text} ${entry.url}` : entry.text;
+    frame.console.handle(tabId, method, { entry: { ...entry, text } });
+  }
+
+  /** The iframe is gone: save its open sockets and forget it. */
+  detach(sessionId: unknown): void {
+    const frame = this.frames.get(sessionId as string);
+    if (!frame) return;
+    this.frames.delete(sessionId as string);
+    frame.network.flushOpen();
+  }
+
+  /** Save the open sockets of every iframe. Called when the recording stops. */
+  flushOpen(): void {
+    for (const { network } of this.frames.values()) network.flushOpen();
+  }
+
+  reset(): void {
+    for (const frame of this.frames.values()) {
+      frame.network.reset();
+      frame.console.reset();
+    }
+    this.frames.clear();
+    this.seenLogs.clear();
+  }
+
+  /** Bodies and socket text can hold payment or sign-in data, so they are left out. */
+  private handleNetwork(tabId: number, frame: Frame, method: string, params: Params): void {
+    if (method === 'Network.requestWillBeSent') {
+      frame.started.add(params.requestId);
+      const request = { ...(params.request as Params), postData: undefined };
+      frame.network.handle(tabId, method, { ...params, request });
+      return;
+    }
+    if (method === 'Network.webSocketCreated') frame.started.add(params.requestId);
+    if (method.startsWith('Network.webSocketFrame')) return;
+    // Extra headers can arrive before the start of their request.
+    if (!method.endsWith('ExtraInfo') && !frame.started.has(params.requestId)) return;
+    frame.network.handle(tabId, method, params);
+  }
+
+  private add(sessionId: string): Frame {
+    const { emit, getSettings, sessionStart } = this.deps;
+    const noBody = () => Promise.reject(new Error('Bodies of cross-site iframes are not captured.'));
+    const frame: Frame = {
+      network: new NetworkCapturer({
+        send: noBody,
+        storeBodyAsset: noBody,
+        emit,
+        getSettings,
+        sessionStart,
+      }),
+      console: new ConsoleCapturer(emit, getSettings),
+      started: new Set(),
+    };
+    this.frames.set(sessionId, frame);
+    return frame;
+  }
+}

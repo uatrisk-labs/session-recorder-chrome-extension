@@ -28,6 +28,8 @@ recording:
 - Network requests and responses (via `chrome.debugger` / CDP), including bodies
   and headers
 - Console logs, exceptions, and failed requests
+- The same from cross-site iframes, such as an embedded payment form, but without
+  request bodies, response bodies, or WebSocket messages
 - Clicks, inputs, scrolls, keystrokes, and page navigations
 - Screenshots of the recorded tab
 - Microphone audio, when you start voice narration

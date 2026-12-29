@@ -1,0 +1,164 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CaptureSettings, RawEvent } from '@/lib/session/types';
+import { DebuggerManager } from './debugger';
+import { FrameCapture } from './frames';
+
+const T0 = 1_700_000_000_000;
+const settings = {
+  redactionEnabled: true,
+  customRedaction: { headerNames: [], bodyKeyPatterns: [], urlParamPatterns: [] },
+  inlineBodyCapBytes: 65_536,
+  captureApiSpec: true,
+} as unknown as CaptureSettings;
+
+let events: RawEvent[];
+let frames: FrameCapture;
+let since: number;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(T0);
+  events = [];
+  since = T0;
+  frames = new FrameCapture({
+    emit: (raw) => events.push(raw),
+    getSettings: () => settings,
+    sessionStart: () => T0,
+    since: () => since,
+  });
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+const net = (session: string, name: string, params: object) =>
+  frames.handle(1, session, `Network.${name}`, { ...params });
+const logEntry = (id: string, url: string, timestamp = T0) => ({
+  entry: {
+    source: 'network',
+    level: 'error',
+    text: 'Failed to load resource: the server responded with a status of 500 ()',
+    url,
+    networkRequestId: id,
+    timestamp,
+  },
+});
+async function request(session: string, id: string, url: string): Promise<void> {
+  net(session, 'requestWillBeSent', {
+    requestId: id,
+    type: 'Fetch',
+    request: { url, method: 'POST', headers: {}, postData: 'card=SECRET' },
+  });
+  net(session, 'responseReceived', { requestId: id, hasExtraInfo: false, response: { url, status: 500, headers: {} } });
+  net(session, 'loadingFinished', { requestId: id });
+  await vi.advanceTimersByTimeAsync(0);
+}
+const requests = () => events.filter((e): e is RawEvent<'net-request'> => e.type === 'net-request');
+const errors = () => events.filter((e): e is RawEvent<'error'> => e.type === 'error').map((e) => e.payload.message);
+
+describe('FrameCapture', () => {
+  it('keeps two iframes that use the same request ID apart, and never records a body', async () => {
+    await request('A', '7.1', 'https://pay.test/a');
+    await request('B', '7.1', 'https://bank.test/b');
+    expect(requests().map((e) => [e.payload.method, e.payload.url, e.payload.status])).toEqual([
+      ['POST', 'https://pay.test/a', 500],
+      ['POST', 'https://bank.test/b', 500],
+    ]);
+    expect(JSON.stringify(events)).not.toContain('SECRET');
+    expect(requests()[0]!.payload.responseBody).toEqual({ present: false });
+  });
+
+  it('records console errors and exceptions, but not the ones from before the recording or a pause', () => {
+    const send = (text: string, timestamp: number) => {
+      frames.handle(1, 'A', 'Runtime.exceptionThrown', { timestamp, exceptionDetails: { text } });
+      frames.handle(1, 'A', 'Log.entryAdded', { entry: { source: 'other', level: 'error', text: `log ${text}`, timestamp } });
+    };
+    send('old', T0 - 1);
+    send('new', T0);
+    since = T0 + 1000;
+    send('paused', T0 + 999);
+    expect(errors()).toEqual(['new', 'log new']);
+  });
+
+  it('names the URL of a request that failed before the iframe was joined', () => {
+    // No start was seen, so there is no request record with an invented method.
+    net('A', 'responseReceived', { requestId: '9', hasExtraInfo: false, response: { url: 'https://pay.test/early', status: 500, headers: {} } });
+    net('A', 'loadingFinished', { requestId: '9' });
+    frames.handle(1, 'A', 'Log.entryAdded', logEntry('9', 'https://pay.test/early?token=SECRET'));
+    expect(requests()).toEqual([]);
+    expect(errors()).toHaveLength(1);
+    expect(errors()[0]).toContain('status of 500 () https://pay.test/early');
+    expect(errors()[0]).not.toContain('SECRET');
+  });
+
+  it('records an entry once when Chrome replays it to several iframes or after the main page', () => {
+    frames.handle(1, 'A', 'Log.entryAdded', logEntry('1', 'https://pay.test/x'));
+    frames.handle(1, 'B', 'Log.entryAdded', logEntry('1', 'https://pay.test/x'));
+    frames.noteLog(1, logEntry('2', 'https://shop.test/main'));
+    frames.handle(1, 'B', 'Log.entryAdded', logEntry('2', 'https://shop.test/main'));
+    expect(errors()).toHaveLength(1);
+  });
+
+  it('saves an open socket without its messages when the iframe goes away', () => {
+    net('A', 'webSocketCreated', { requestId: 'ws', url: 'wss://pay.test/live' });
+    net('A', 'webSocketFrameReceived', { requestId: 'ws', response: { opcode: 1, payloadData: 'SECRET' } });
+    frames.detach('A');
+    frames.flushOpen();
+    expect(requests()).toHaveLength(1);
+    expect(requests()[0]!.payload).toMatchObject({ url: 'wss://pay.test/live', wsFrames: [] });
+  });
+});
+
+describe('DebuggerManager iframes', () => {
+  function setup(answer: (method: string) => 'ok' | 'fail' | 'hang') {
+    const sent: { sessionId?: string; method: string; params?: Record<string, unknown> }[] = [];
+    let fire!: (source: object, method: string, params?: object) => void;
+    const runtime: { lastError?: { message: string } } = {};
+    vi.stubGlobal('chrome', {
+      runtime,
+      debugger: {
+        onEvent: { addListener: (fn: typeof fire) => (fire = fn) },
+        onDetach: { addListener: () => {} },
+        attach: (_t: object, _v: string, cb: () => void) => cb(),
+        sendCommand: (target: { sessionId?: string }, method: string, params: never, cb: (r?: object) => void) => {
+          sent.push({ sessionId: target.sessionId, method, params });
+          const result = answer(method);
+          if (result === 'hang') return;
+          if (result === 'fail') runtime.lastError = { message: 'nope' };
+          cb({});
+          delete runtime.lastError;
+        },
+      },
+    });
+    return { dbg: new DebuggerManager(), sent, fire: (...a: Parameters<typeof fire>) => fire(...a) };
+  }
+
+  it.each(['fail', 'hang'] as const)('still records the page when joining iframes %ss', async (result) => {
+    const { dbg, sent } = setup((method) => (method === 'Target.setAutoAttach' ? result : 'ok'));
+    await dbg.attach(1);
+    expect(dbg.isAttached(1)).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ method: 'Target.setAutoAttach', params: { waitForDebuggerOnStart: false } });
+  });
+
+  it('sets up a nested iframe without waiting for any answer, and tags its events', async () => {
+    const { dbg, sent, fire } = setup(() => 'ok');
+    await dbg.attach(1);
+    const seen: unknown[] = [];
+    dbg.onEvent((tabId, method, _params, sessionId) => seen.push([tabId, method, sessionId]));
+    sent.length = 0;
+    fire({ tabId: 1, sessionId: 'outer' }, 'Target.attachedToTarget', { sessionId: 'inner', targetInfo: { type: 'iframe' } });
+    expect(sent.map((c) => [c.sessionId, c.method])).toEqual([
+      ['inner', 'Network.enable'],
+      ['inner', 'Target.setAutoAttach'],
+      ['inner', 'Runtime.enable'],
+      ['inner', 'Log.enable'],
+    ]);
+    fire({ tabId: 1, sessionId: 'inner' }, 'Runtime.exceptionThrown', {});
+    fire({ tabId: 1 }, 'Runtime.exceptionThrown', {});
+    expect(seen).toEqual([
+      [1, 'Runtime.exceptionThrown', 'inner'],
+      [1, 'Runtime.exceptionThrown', undefined],
+    ]);
+  });
+});

@@ -69,6 +69,7 @@ import {
   updateSession,
 } from '@/lib/storage';
 import { DebuggerManager } from '@/lib/capture/debugger';
+import { FrameCapture } from '@/lib/capture/frames';
 import { NetworkCapturer } from '@/lib/capture/network';
 import { ConsoleCapturer } from '@/lib/capture/console';
 import { ScreenshotScheduler } from '@/lib/capture/screenshots';
@@ -174,6 +175,8 @@ class Orchestrator {
   // --- session state ---
   private current: Session | null = null;
   private sessionStartEpoch = 0;
+  /** When recording last started or resumed, for entries Chrome replays from iframes. */
+  private framesSince = 0;
   private paused = false;
   private micOn = false;
   private videoOn = false;
@@ -219,6 +222,7 @@ class Orchestrator {
   private readonly dbg: DebuggerManager;
   private readonly network: NetworkCapturer;
   private readonly console: ConsoleCapturer;
+  private readonly frames: FrameCapture;
   private readonly screenshots: ScreenshotScheduler;
   private readonly multitab: MultiTabTracker;
 
@@ -237,6 +241,13 @@ class Orchestrator {
       (raw) => this.recordEvent(raw),
       () => this.activeSettings(),
     );
+
+    this.frames = new FrameCapture({
+      emit: (raw) => this.recordEvent(raw),
+      getSettings: () => this.activeSettings(),
+      sessionStart: () => this.sessionStartEpoch,
+      since: () => this.framesSince,
+    });
 
     this.screenshots = new ScreenshotScheduler({
       captureScreenshot: (tabId, quality) =>
@@ -260,7 +271,16 @@ class Orchestrator {
 
   init(): void {
     // CDP fan-out: one shared listener in DebuggerManager, routed here.
-    this.dbg.onEvent((tabId, method, params) => {
+    this.dbg.onEvent((tabId, method, params, sessionId) => {
+      if (method === 'Target.detachedFromTarget') {
+        this.frames.detach(params.sessionId);
+        return;
+      }
+      if (sessionId !== undefined) {
+        this.frames.handle(tabId, sessionId, method, params);
+        return;
+      }
+      if (method === 'Log.entryAdded') this.frames.noteLog(tabId, params);
       if (method.startsWith('Network.')) {
         this.network.handle(tabId, method, params);
       } else if (CONSOLE_METHODS.has(method)) {
@@ -412,6 +432,7 @@ class Orchestrator {
     this.current = session;
     this.lastStopped = null;
     this.sessionStartEpoch = now;
+    this.framesSince = now;
     this.paused = false;
     this.micOn = false;
     this.videoOn = false;
@@ -424,6 +445,7 @@ class Orchestrator {
     this.writer = new EventWriter();
     this.network.reset();
     this.console.reset();
+    this.frames.reset();
     this.screenshots.reset();
 
     await createSession(session);
@@ -625,6 +647,7 @@ class Orchestrator {
     // Emit any still-open websockets (e.g. a chat socket) WITH their accumulated
     // frames before we detach — otherwise the conversation is lost.
     this.network.flushOpen();
+    this.frames.flushOpen();
 
     await this.writer?.flush().catch(() => {});
     this.writer?.dispose();
@@ -706,6 +729,7 @@ class Orchestrator {
     const session = this.current;
     if (!session) return { ok: false };
     this.paused = false;
+    this.framesSince = Date.now();
     session.status = 'recording';
     if (this.micOn) void this.sendToOffscreen({ kind: 'audio/resume' });
     if (this.videoOn) await this.resumeVideo();
@@ -2070,6 +2094,7 @@ class Orchestrator {
 
       this.current = live;
       this.sessionStartEpoch = live.startedAt;
+      this.framesSince = Date.now();
       this.paused = live.status === 'paused';
       this.micOn = false;
       // The offscreen doc survives SW restarts and may still be recording; its
@@ -2084,6 +2109,7 @@ class Orchestrator {
       this.writer = new EventWriter();
       this.network.reset();
       this.console.reset();
+      this.frames.reset();
       this.screenshots.reset();
 
       // Restore the timeline's problems, notes and counts from the recording.
