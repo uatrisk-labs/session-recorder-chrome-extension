@@ -103,10 +103,22 @@ export async function launchWithWorkerOnly(): Promise<RawWorkerSession> {
       '--no-default-browser-check',
       'about:blank',
     ],
-    { stdio: ['ignore', 'ignore', 'pipe'] },
+    // Own a process group so teardown can terminate Chromium's child processes too.
+    { stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' },
   );
 
   let ws: WebSocket | undefined;
+  const signalBrowser = (signal: NodeJS.Signals) => {
+    try {
+      if (process.platform !== 'win32' && proc.pid !== undefined) {
+        process.kill(-proc.pid, signal);
+      } else {
+        proc.kill(signal);
+      }
+    } catch {
+      /* already exited */
+    }
+  };
   const closeAll = async () => {
     try {
       ws?.close();
@@ -116,14 +128,15 @@ export async function launchWithWorkerOnly(): Promise<RawWorkerSession> {
     if (proc.exitCode === null) {
       await new Promise<void>((resolve) => {
         const killTimer = setTimeout(() => {
-          proc.kill('SIGKILL');
-          resolve();
+          signalBrowser('SIGKILL');
         }, 5_000);
-        proc.once('exit', () => {
+        // Wait for `close` (not `exit`) so child processes inheriting stderr
+        // have finished writing to profileDir before we remove it.
+        proc.once('close', () => {
           clearTimeout(killTimer);
           resolve();
         });
-        proc.kill('SIGTERM');
+        signalBrowser('SIGTERM');
       });
     }
     rmSync(profileDir, { recursive: true, force: true });
