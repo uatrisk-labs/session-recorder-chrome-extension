@@ -95,6 +95,21 @@ describe('FrameCapture', () => {
     expect(errors()[0]).not.toContain('SECRET');
   });
 
+  it.each([true, false])('never records the fragment of a log entry URL (redaction: %s)', (redactionEnabled) => {
+    settings.redactionEnabled = redactionEnabled;
+    const url = "https://pay.test/O'Brien?a=1#%74oken=SECRET";
+    frames.handle(1, 'A', 'Log.entryAdded', logEntry('9', url));
+    // A message about the document itself: here the URL becomes the source.
+    frames.handle(1, 'A', 'Log.entryAdded', {
+      entry: { source: 'recommendation', level: 'warning', text: 'hint', url, lineNumber: 3, timestamp: T0 },
+    });
+    frames.flushOpen();
+    settings.redactionEnabled = true;
+    expect(errors()).toEqual([expect.stringMatching(/ https:\/\/pay\.test\/O'Brien\?a=1$/)]);
+    expect(events[1]!.payload).toMatchObject({ text: 'hint', source: "https://pay.test/O'Brien?a=1:3" });
+    expect(JSON.stringify(events)).not.toContain('SECRET');
+  });
+
   it('records an entry once when Chrome replays it to several iframes or after the main page', () => {
     frames.handle(1, 'A', 'Log.entryAdded', logEntry('1', 'https://pay.test/x'));
     frames.handle(1, 'B', 'Log.entryAdded', logEntry('1', 'https://pay.test/x'));
@@ -140,10 +155,11 @@ describe('FrameCapture', () => {
     expect(requests()).toEqual([]);
   });
 
-  it('drops a socket that closes during a pause, but keeps one that only gets messages', () => {
-    for (const id of ['closed', 'open']) net('A', 'webSocketCreated', { requestId: id, url: `wss://pay.test/${id}` });
+  it('drops a socket that closes or fails during a pause, but keeps one that only gets messages', () => {
+    for (const id of ['closed', 'failed', 'open']) net('A', 'webSocketCreated', { requestId: id, url: `wss://pay.test/${id}` });
     paused = true;
     net('A', 'webSocketClosed', { requestId: 'closed' });
+    net('A', 'webSocketFrameError', { requestId: 'failed', errorMessage: 'bad frame' });
     net('A', 'webSocketFrameReceived', { requestId: 'open', response: { opcode: 1, payloadData: 'SECRET' } });
     paused = false;
     frames.flushOpen();

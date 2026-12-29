@@ -32,7 +32,7 @@ interface Frame {
 type Params = Record<string, unknown>;
 
 /** Content of a running download or socket. It is never recorded, so it may arrive during a pause. */
-const STREAMED = /^Network\.(dataReceived|eventSourceMessage|webSocketFrame)/;
+const STREAMED = /^Network\.(dataReceived|eventSourceMessage|webSocketFrame(Sent|Received))$/;
 
 export class FrameCapture {
   private readonly frames = new Map<string, Frame>();
@@ -69,12 +69,14 @@ export class FrameCapture {
     }
     const entry = (params.entry ?? {}) as Params;
     if (!(Number(entry.timestamp) >= this.deps.since()) || !this.noteLog(tabId, params)) return;
+    // Without its fragment, like the URL of a recorded request: a fragment can hold a token.
+    const url = (entry.url as string | undefined)?.split('#', 1)[0];
     // The text of a failed request ("... status of 500") does not name its URL.
     // Redact it here: in free text, a URL is only recognized up to a character such as a quote.
     const { redactionEnabled, customRedaction } = this.deps.getSettings();
-    const url = redactionEnabled ? redactUrl(String(entry.url), customRedaction) : entry.url;
-    const text = entry.networkRequestId && entry.url ? `${entry.text} ${url}` : entry.text;
-    frame.console.handle(tabId, method, { entry: { ...entry, text } });
+    const shown = url && redactionEnabled ? redactUrl(url, customRedaction) : url;
+    const text = entry.networkRequestId && url ? `${entry.text} ${shown}` : entry.text;
+    frame.console.handle(tabId, method, { entry: { ...entry, url, text } });
   }
 
   /** The iframe is gone: save its held console message and open sockets now, in this recording. */
