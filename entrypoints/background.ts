@@ -656,6 +656,7 @@ class Orchestrator {
     for (const t of this.dbg.attachedTabs()) {
       await this.dbg.detach(t).catch(() => {});
     }
+    this.frames.reset();
     this.multitab.stop();
     this.unregisterNavListeners();
     this.stopHeartbeat();

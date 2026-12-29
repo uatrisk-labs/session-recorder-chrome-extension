@@ -155,6 +155,51 @@ describe('FrameCapture', () => {
     expect(requests()).toEqual([]);
   });
 
+  it('never records a header, also not from a redirect', async () => {
+    const headers = { Location: '/cb?token=SECRET#SECRET', Refresh: '0;url=/?token=SECRET', Referer: 'https://pay.test/?token=SECRET' };
+    const start = (path: string, redirect?: object) =>
+      net('A', 'requestWillBeSent', { requestId: 'r', request: { url: `https://pay.test/${path}`, method: 'GET', headers }, ...redirect });
+    net('A', 'requestWillBeSentExtraInfo', { requestId: 'r', headers });
+    start('a');
+    net('A', 'responseReceivedExtraInfo', { requestId: 'r', statusCode: 302, headers });
+    start('b', { redirectResponse: { status: 302, headers }, redirectHasExtraInfo: true });
+    net('A', 'responseReceived', { requestId: 'r', hasExtraInfo: true, response: { status: 200, headers } });
+    net('A', 'loadingFinished', { requestId: 'r' });
+    await vi.advanceTimersByTimeAsync(0);
+    net('A', 'responseReceivedExtraInfo', { requestId: 'r', statusCode: 200, headers });
+    expect(requests().map((e) => [e.payload.url, e.payload.status])).toEqual([['https://pay.test/a', 302], ['https://pay.test/b', 200]]);
+    expect(JSON.stringify(events)).not.toContain('SECRET');
+  });
+
+  it('keeps the status of an error response that CORS hides from the page', () => {
+    net('A', 'requestWillBeSent', { requestId: 'r', request: { url: 'https://api.test/', method: 'GET', headers: {} } });
+    net('A', 'responseReceivedExtraInfo', { requestId: 'r', statusCode: 500, headers: {} });
+    net('A', 'loadingFailed', { requestId: 'r', errorText: 'net::ERR_FAILED' });
+    expect(requests()[0]!.payload).toMatchObject({ status: 500, failed: true });
+  });
+
+  it('holds no data of ended or paused requests in a long recording', async () => {
+    for (let i = 0; i < 6000; i++) {
+      paused = i % 3 === 0;
+      net('A', 'requestWillBeSentExtraInfo', { requestId: `${i}`, headers: {} });
+      net('A', 'requestWillBeSent', { requestId: `${i}`, request: { url: `https://pay.test/${i}`, method: 'GET', headers: {} } });
+      net('A', 'webSocketCreated', { requestId: `ws${i}`, url: 'wss://pay.test/' });
+      if (i % 3 === 1) paused = true;
+      net('A', 'responseReceived', { requestId: `${i}`, hasExtraInfo: true, response: { status: 200, headers: {} } });
+      paused = false;
+      net('A', i % 2 ? 'loadingFinished' : 'loadingFailed', { requestId: `${i}` });
+      net('A', 'webSocketClosed', { requestId: `ws${i}` });
+      net('A', 'responseReceivedExtraInfo', { requestId: `${i}`, statusCode: 500, headers: {} });
+      frames.handle(1, 'A', 'Log.entryAdded', logEntry(`${i}`, 'https://pay.test/'));
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    const { frames: map, seenLogs } = frames as unknown as { frames: Map<string, any>; seenLogs: Set<string> };
+    const { running, network } = map.get('A');
+    expect([running.size, network.pending.size, network.httpChains.size]).toEqual([0, 0, 0]);
+    expect(seenLogs.size).toBe(5000);
+    expect(requests().filter((e) => !e.payload.websocket)).toHaveLength(2000);
+  });
+
   it('drops a socket that closes or fails during a pause, but keeps one that only gets messages', () => {
     for (const id of ['closed', 'failed', 'open']) net('A', 'webSocketCreated', { requestId: id, url: `wss://pay.test/${id}` });
     paused = true;

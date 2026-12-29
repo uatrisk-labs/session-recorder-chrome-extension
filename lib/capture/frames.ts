@@ -23,16 +23,20 @@ export interface FrameDeps {
 interface Frame {
   network: NetworkCapturer;
   console: ConsoleCapturer;
-  /** Requests whose start was seen; the rest would have no known method. */
-  started: Set<unknown>;
-  /** Requests and sockets that are never saved: a pause or the late join hid a part of them. */
-  dropped: Set<unknown>;
+  /** Running requests and sockets that were seen from their start. Only these are recorded. */
+  running: Set<unknown>;
 }
 
 type Params = Record<string, unknown>;
 
 /** Content of a running download or socket. It is never recorded, so it may arrive during a pause. */
 const STREAMED = /^Network\.(dataReceived|eventSourceMessage|webSocketFrame(Sent|Received))$/;
+
+/** The last event of a request or socket. */
+const ENDED = /^Network\.(loadingFinished|loadingFailed|webSocketClosed)$/;
+
+/** Chrome keeps, and so replays, at most 1000 log entries per process. This covers several busy ones. */
+const MAX_SEEN_LOGS = 5000;
 
 export class FrameCapture {
   private readonly frames = new Map<string, Frame>();
@@ -46,23 +50,21 @@ export class FrameCapture {
    */
   noteLog(tabId: number, params: Params): boolean {
     const e = (params.entry ?? {}) as Params;
-    const key = JSON.stringify([tabId, e.networkRequestId, e.timestamp, e.url, e.text]);
+    const key = `${tabId} ${e.networkRequestId} ${e.timestamp}`;
     if (this.seenLogs.has(key)) return false;
     this.seenLogs.add(key);
+    if (this.seenLogs.size > MAX_SEEN_LOGS) this.seenLogs.delete(this.seenLogs.values().next().value!);
     return true;
   }
 
   /** Route an event from an iframe's debugger session. */
   handle(tabId: number, sessionId: string, method: string, params: Params): void {
     const frame = this.frames.get(sessionId) ?? this.add(sessionId);
-    if (this.deps.paused()) {
-      if (method.startsWith('Network.') && !STREAMED.test(method)) frame.dropped.add(params.requestId);
-      return;
-    }
     if (method.startsWith('Network.')) {
       this.handleNetwork(tabId, frame, method, params);
       return;
     }
+    if (this.deps.paused()) return;
     if (method !== 'Log.entryAdded') {
       if (Number(params.timestamp) >= this.deps.since()) frame.console.handle(tabId, method, params);
       return;
@@ -105,41 +107,48 @@ export class FrameCapture {
     this.seenLogs.clear();
   }
 
-  /** Bodies and socket text can hold payment or sign-in data, so they are left out. */
-  private handleNetwork(tabId: number, frame: Frame, method: string, params: Params): void {
-    if (method === 'Network.requestWillBeSent') {
-      // A redirect whose first part was not seen.
-      if (params.redirectResponse && !frame.started.has(params.requestId)) frame.dropped.add(params.requestId);
-      frame.started.add(params.requestId);
-      const request = { ...(params.request as Params), postData: undefined };
-      frame.network.handle(tabId, method, { ...params, request });
+  private handleNetwork(tabId: number, { network, running }: Frame, method: string, params: Params): void {
+    const id = params.requestId;
+    // Content is never recorded: bodies and socket text can hold payment or sign-in data.
+    if (STREAMED.test(method)) return;
+    if (this.deps.paused()) {
+      // Never save a request that was active in a pause. Ending it here also frees its data.
+      if (running.delete(id)) network.handle(tabId, 'Network.loadingFailed', { requestId: id });
       return;
     }
-    if (method === 'Network.webSocketCreated') frame.started.add(params.requestId);
-    if (STREAMED.test(method)) return;
-    // Extra headers can arrive before the start of their request.
-    if (!method.endsWith('ExtraInfo') && !frame.started.has(params.requestId)) return;
-    frame.network.handle(tabId, method, params);
+    // A redirect is not a start: its first part was in a pause or before the join.
+    const starts = method === 'Network.requestWillBeSent' && !params.redirectResponse;
+    if (starts || method === 'Network.webSocketCreated') running.add(id);
+    if (!running.has(id)) return;
+    if (method.endsWith('ExtraInfo')) {
+      // Only needed for an HTTP error that CORS hides from the page: nothing else has its status.
+      if (!(Number(params.statusCode) >= 400)) return;
+      method = 'Network.responseReceived';
+      params = { requestId: id, response: { status: params.statusCode } };
+    }
+    const request = { ...(params.request as Params), postData: undefined };
+    network.handle(tabId, method, { ...params, request, hasExtraInfo: false, redirectHasExtraInfo: false });
+    if (ENDED.test(method)) running.delete(id);
   }
 
   private add(sessionId: string): Frame {
-    const { emit, getSettings, sessionStart } = this.deps;
+    const { emit, getSettings, sessionStart, paused } = this.deps;
     const noBody = () => Promise.reject(new Error('Bodies of cross-site iframes are not captured.'));
-    const dropped = new Set<unknown>();
     const frame: Frame = {
       network: new NetworkCapturer({
         send: noBody,
         storeBodyAsset: noBody,
-        // The only way out for requests and sockets, so nothing dropped can be saved.
+        // The only way out for requests and sockets. Headers can hold tokens, also in URLs such as
+        // `Location`, so none are saved.
         emit: (raw) => {
-          if (!dropped.has((raw as RawEvent<'net-request'>).payload.requestId)) emit(raw);
+          const payload = { ...raw.payload, requestHeaders: [], responseHeaders: [] };
+          if (!paused()) emit({ ...raw, payload } as RawEvent);
         },
         getSettings,
         sessionStart,
       }),
       console: new ConsoleCapturer(emit, getSettings),
-      started: new Set(),
-      dropped,
+      running: new Set(),
     };
     this.frames.set(sessionId, frame);
     return frame;
