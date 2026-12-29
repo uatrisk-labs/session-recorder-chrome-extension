@@ -63,11 +63,12 @@ export class FrameCapture {
     frame.console.handle(tabId, method, { entry: { ...entry, text } });
   }
 
-  /** The iframe is gone: save its open sockets and forget it. */
+  /** The iframe is gone: save its held console message and open sockets now, in this recording. */
   detach(sessionId: unknown): void {
     const frame = this.frames.get(sessionId as string);
     if (!frame) return;
     this.frames.delete(sessionId as string);
+    frame.console.flush();
     frame.network.flushOpen();
   }
 

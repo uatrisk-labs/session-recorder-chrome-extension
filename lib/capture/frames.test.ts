@@ -108,6 +108,19 @@ describe('FrameCapture', () => {
     expect(requests()).toHaveLength(1);
     expect(requests()[0]!.payload).toMatchObject({ url: 'wss://pay.test/live', wsFrames: [] });
   });
+
+  it('saves a held console message when the iframe goes away, and not in a later recording', () => {
+    frames.handle(1, 'A', 'Runtime.consoleAPICalled', {
+      type: 'error',
+      timestamp: T0,
+      args: [{ type: 'string', value: 'card declined' }],
+    });
+    frames.detach('A');
+    expect(events).toMatchObject([{ type: 'console', payload: { text: 'card declined' } }]);
+    frames.reset();
+    vi.advanceTimersByTime(5000);
+    expect(events).toHaveLength(1);
+  });
 });
 
 describe('DebuggerManager iframes', () => {

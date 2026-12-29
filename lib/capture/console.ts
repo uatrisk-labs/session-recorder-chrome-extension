@@ -231,7 +231,7 @@ export class ConsoleCapturer {
   }
 
   /** Emit the pending console event (if any) and clear the timer. */
-  private flush(): void {
+  flush(): void {
     if (this.timer !== null) {
       clearTimeout(this.timer);
       this.timer = null;
