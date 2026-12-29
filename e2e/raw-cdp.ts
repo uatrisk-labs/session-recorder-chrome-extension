@@ -86,6 +86,8 @@ export async function launchWithWorkerOnly(): Promise<RawWorkerSession> {
     chromium.executablePath(),
     [
       '--headless=new',
+      // Ubuntu CI runners block Chromium's user-namespace sandbox under AppArmor.
+      ...(process.env.CI && process.platform === 'linux' ? ['--no-sandbox'] : []),
       '--remote-debugging-port=0',
       `--user-data-dir=${profileDir}`,
       `--disable-extensions-except=${EXT_PATH}`,
