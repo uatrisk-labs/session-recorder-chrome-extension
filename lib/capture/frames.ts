@@ -9,11 +9,13 @@
 import type { CaptureSettings, RawEvent } from '@/lib/session/types';
 import { ConsoleCapturer } from './console';
 import { NetworkCapturer } from './network';
+import { redactUrl } from './redaction';
 
 export interface FrameDeps {
   emit: (raw: RawEvent) => void;
   getSettings: () => CaptureSettings;
   sessionStart: () => number;
+  paused: () => boolean;
   /** Epoch ms when recording last started or resumed; older replayed entries are dropped. */
   since: () => number;
 }
@@ -48,6 +50,11 @@ export class FrameCapture {
   /** Route an event from an iframe's debugger session. */
   handle(tabId: number, sessionId: string, method: string, params: Params): void {
     const frame = this.frames.get(sessionId) ?? this.add(sessionId);
+    if (this.deps.paused()) {
+      // A request seen during a pause is dropped, also when it ends after the pause.
+      if (method !== 'Network.dataReceived') frame.started.delete(params.requestId);
+      return;
+    }
     if (method.startsWith('Network.')) {
       this.handleNetwork(tabId, frame, method, params);
       return;
@@ -59,7 +66,10 @@ export class FrameCapture {
     const entry = (params.entry ?? {}) as Params;
     if (!(Number(entry.timestamp) >= this.deps.since()) || !this.noteLog(tabId, params)) return;
     // The text of a failed request ("... status of 500") does not name its URL.
-    const text = entry.networkRequestId && entry.url ? `${entry.text} ${entry.url}` : entry.text;
+    // Redact it here: in free text, a URL is only recognized up to a character such as a quote.
+    const { redactionEnabled, customRedaction } = this.deps.getSettings();
+    const url = redactionEnabled ? redactUrl(String(entry.url), customRedaction) : entry.url;
+    const text = entry.networkRequestId && entry.url ? `${entry.text} ${url}` : entry.text;
     frame.console.handle(tabId, method, { entry: { ...entry, text } });
   }
 
@@ -72,9 +82,12 @@ export class FrameCapture {
     frame.network.flushOpen();
   }
 
-  /** Save the open sockets of every iframe. Called when the recording stops. */
+  /** Save the held console message and open sockets of every iframe. Called when the recording stops. */
   flushOpen(): void {
-    for (const { network } of this.frames.values()) network.flushOpen();
+    for (const frame of this.frames.values()) {
+      frame.console.flush();
+      frame.network.flushOpen();
+    }
   }
 
   reset(): void {

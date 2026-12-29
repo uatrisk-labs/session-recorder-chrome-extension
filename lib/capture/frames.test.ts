@@ -14,16 +14,19 @@ const settings = {
 let events: RawEvent[];
 let frames: FrameCapture;
 let since: number;
+let paused: boolean;
 
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(T0);
   events = [];
   since = T0;
+  paused = false;
   frames = new FrameCapture({
     emit: (raw) => events.push(raw),
     getSettings: () => settings,
     sessionStart: () => T0,
+    paused: () => paused,
     since: () => since,
   });
 });
@@ -85,7 +88,7 @@ describe('FrameCapture', () => {
     // No start was seen, so there is no request record with an invented method.
     net('A', 'responseReceived', { requestId: '9', hasExtraInfo: false, response: { url: 'https://pay.test/early', status: 500, headers: {} } });
     net('A', 'loadingFinished', { requestId: '9' });
-    frames.handle(1, 'A', 'Log.entryAdded', logEntry('9', 'https://pay.test/early?token=SECRET'));
+    frames.handle(1, 'A', 'Log.entryAdded', logEntry('9', "https://pay.test/early/O'Brien?%74oken=SECRET"));
     expect(requests()).toEqual([]);
     expect(errors()).toHaveLength(1);
     expect(errors()[0]).toContain('status of 500 () https://pay.test/early');
@@ -109,13 +112,30 @@ describe('FrameCapture', () => {
     expect(requests()[0]!.payload).toMatchObject({ url: 'wss://pay.test/live', wsFrames: [] });
   });
 
-  it('saves a held console message when the iframe goes away, and not in a later recording', () => {
+  it('drops a request or socket seen during a pause, also when it ends later', async () => {
+    const start = (id: string) =>
+      net('A', 'requestWillBeSent', { requestId: id, request: { url: `https://pay.test/${id}`, method: 'GET', headers: {} } });
+    start('before');
+    paused = true;
+    start('during');
+    net('A', 'webSocketCreated', { requestId: 'ws', url: 'wss://pay.test/live' });
+    net('A', 'dataReceived', { requestId: 'before' });
+    paused = false;
+    for (const id of ['before', 'during']) net('A', 'loadingFailed', { requestId: id, errorText: 'net::ERR_FAILED' });
+    frames.flushOpen();
+    expect(requests().map((e) => e.payload.url)).toEqual(['https://pay.test/before']);
+  });
+
+  it.each([
+    ['the iframe goes away', () => frames.detach('A')],
+    ['the recording stops', () => frames.flushOpen()],
+  ])('saves a held console message when %s, and not in a later recording', (_when, end) => {
     frames.handle(1, 'A', 'Runtime.consoleAPICalled', {
       type: 'error',
       timestamp: T0,
       args: [{ type: 'string', value: 'card declined' }],
     });
-    frames.detach('A');
+    end();
     expect(events).toMatchObject([{ type: 'console', payload: { text: 'card declined' } }]);
     frames.reset();
     vi.advanceTimersByTime(5000);

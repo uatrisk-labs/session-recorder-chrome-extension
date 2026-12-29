@@ -246,6 +246,7 @@ class Orchestrator {
       emit: (raw) => this.recordEvent(raw),
       getSettings: () => this.activeSettings(),
       sessionStart: () => this.sessionStartEpoch,
+      paused: () => this.paused,
       since: () => this.framesSince,
     });
 
