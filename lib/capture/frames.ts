@@ -357,7 +357,18 @@ export class FrameCaptureManager {
     this.tabUnlinkedLogOwners.delete(tabId);
   }
 
-  /** Flush pending console messages, error responses, and recovered requests across all frames (before pause). */
+  /** Flush pending console messages across all frames before pause is set (they lack fromFlush). */
+  flushConsole(): void {
+    for (const session of Array.from(this.sessions.values())) {
+      try {
+        session.console.flush();
+      } catch {
+        /* keep flushing remaining frames */
+      }
+    }
+  }
+
+  /** Flush pending console messages, error responses, and recovered requests across all frames (pause calls flushConsole first). */
   flushPendingErrors(): void {
     for (const session of Array.from(this.sessions.values())) {
       this.flushSession(session, 'errors');
