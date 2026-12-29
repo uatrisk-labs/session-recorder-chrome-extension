@@ -9,11 +9,12 @@
  * work in plain async/await.
  */
 
-/** A CDP protocol event, routed to every registered handler. */
+/** A CDP protocol event, routed to every registered handler. `sessionId` is set for a cross-site iframe. */
 export type CdpEventHandler = (
   tabId: number,
   method: string,
   params: Record<string, unknown>,
+  sessionId?: string,
 ) => void;
 
 /** Fired when the debugger detaches from a tab (DevTools opened, tab closed, …). */
@@ -34,6 +35,25 @@ const ENABLE_SEQUENCE: ReadonlyArray<{ method: string; params?: object }> = [
     },
   },
   { method: 'Page.enable' },
+  { method: 'Runtime.enable' },
+  { method: 'Log.enable' },
+];
+
+/** Joins cross-site iframes. They are never paused, so the page works even if the recorder stalls. */
+const JOIN_IFRAMES = {
+  method: 'Target.setAutoAttach',
+  params: {
+    autoAttach: true,
+    waitForDebuggerOnStart: false,
+    flatten: true,
+    filter: [{ type: 'iframe', exclude: false }],
+  },
+};
+
+/** Sent to a joined iframe all at once: waiting for one could miss its first requests. */
+const IFRAME_SEQUENCE: ReadonlyArray<{ method: string; params?: object }> = [
+  { method: 'Network.enable' },
+  JOIN_IFRAMES,
   { method: 'Runtime.enable' },
   { method: 'Log.enable' },
 ];
@@ -76,23 +96,29 @@ export class DebuggerManager {
 
   /** Bound listeners, kept so they can be removed in `dispose()`. */
   private readonly onEventListener = (
-    source: chrome.debugger.Debuggee,
+    source: chrome.debugger.Debuggee & { sessionId?: string },
     method: string,
     params?: object,
   ): void => {
     if (source.tabId === undefined) return;
     const tabId = source.tabId;
     const p = (params ?? {}) as Record<string, unknown>;
+    if (method === 'Target.attachedToTarget') {
+      for (const command of IFRAME_SEQUENCE) {
+        this.sendBestEffort(tabId, command, p.sessionId as string);
+      }
+    }
     for (const h of this.eventHandlers) {
-      h(tabId, method, p);
+      h(tabId, method, p, source.sessionId);
     }
   };
 
   private readonly onDetachListener = (
-    source: chrome.debugger.Debuggee,
+    source: chrome.debugger.Debuggee & { sessionId?: string },
     reason: string,
   ): void => {
-    if (source.tabId === undefined) return;
+    // A closed iframe does not detach the tab.
+    if (source.tabId === undefined || source.sessionId !== undefined) return;
     const tabId = source.tabId;
     this.attached.delete(tabId);
     for (const h of this.detachHandlers) {
@@ -138,6 +164,9 @@ export class DebuggerManager {
       await this.detach(tabId);
       throw e instanceof Error ? e : new Error(String(e));
     }
+
+    // Not awaited: a failure here must never affect the recording of the page.
+    this.sendBestEffort(tabId, JOIN_IFRAMES);
   }
 
   /**
@@ -163,17 +192,27 @@ export class DebuggerManager {
     return [...this.attached];
   }
 
+  private sendBestEffort(
+    tabId: number,
+    { method, params }: { method: string; params?: object },
+    sessionId?: string,
+  ): void {
+    this.send(tabId, method, params, sessionId).catch(() => {});
+  }
+
   /**
-   * Send a CDP command to a tab and resolve with its result. Rejects with a
-   * readable `Error` on `chrome.runtime.lastError`.
+   * Send a CDP command to a tab, or to one of its iframe sessions, and resolve
+   * with its result. Rejects with a readable `Error` on `chrome.runtime.lastError`.
    */
   send<T = Record<string, unknown>>(
     tabId: number,
     method: string,
     params?: object,
+    sessionId?: string,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
-      chrome.debugger.sendCommand({ tabId }, method, params, (result) => {
+      const target = sessionId ? { tabId, sessionId } : { tabId };
+      chrome.debugger.sendCommand(target, method, params, (result) => {
         const err = chrome.runtime.lastError;
         if (err) {
           reject(toReadableError(err.message, tabId));
