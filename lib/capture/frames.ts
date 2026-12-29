@@ -338,7 +338,7 @@ export class FrameCaptureManager {
     const session = this.sessions.get(sessionId);
     if (!session) return;
     this.sessions.delete(sessionId);
-    this.flushSession(session, 'all');
+    this.flushSession(session);
   }
 
   /** Flush pending work for every frame belonging to a detached tab and remove their state. */
@@ -350,7 +350,7 @@ export class FrameCaptureManager {
       this.sessions.delete(sid);
     }
     for (const session of matches) {
-      this.flushSession(session, 'all');
+      this.flushSession(session);
     }
     this.tabDocRequestIds.delete(tabId);
     this.tabRequestOwners.delete(tabId);
@@ -368,17 +368,10 @@ export class FrameCaptureManager {
     }
   }
 
-  /** Flush pending console messages, error responses, and recovered requests across all frames (pause calls flushConsole first). */
-  flushPendingErrors(): void {
-    for (const session of Array.from(this.sessions.values())) {
-      this.flushSession(session, 'errors');
-    }
-  }
-
   /** Flush pending console messages, finished requests, unfinished responses, and recovered requests (stop). */
   flushAll(): void {
     for (const session of Array.from(this.sessions.values())) {
-      this.flushSession(session, 'all');
+      this.flushSession(session);
     }
   }
 
@@ -475,15 +468,14 @@ export class FrameCaptureManager {
     }
   }
 
-  private flushSession(session: FrameSession, mode: 'all' | 'errors'): void {
+  private flushSession(session: FrameSession): void {
     try {
       session.console.flush();
     } catch {
       /* keep flushing network and remaining frames */
     }
     try {
-      if (mode === 'errors') session.network.flushPendingErrors();
-      else session.network.flushOpen();
+      session.network.flushOpen();
     } catch {
       /* keep flushing remaining frames */
     }

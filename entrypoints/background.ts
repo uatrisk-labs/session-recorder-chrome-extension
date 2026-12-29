@@ -256,7 +256,6 @@ class Orchestrator {
       getSettings: () => this.activeSettings(),
       emit: (raw) => this.recordEvent(raw),
       storeScreenshot: this.storeScreenshot,
-      isPaused: () => this.paused,
     });
 
     this.multitab = new MultiTabTracker({
@@ -373,11 +372,11 @@ class Orchestrator {
     this.feed.apply(event, false);
     broadcast({ kind: 'event/tick', event, counts: session.counts, update: false });
 
-    // Let the screenshot policy react to the just-recorded event, unless
-    // recording is paused, the session is stopping, or the target tab's
-    // debugger is already detached.
+    // Let the screenshot policy react to the just-recorded event, unless it is
+    // a saved unfinished response (older than what the page shows now), the
+    // session is stopping, or the target tab's debugger is already detached.
     if (
-      !this.paused &&
+      !raw.fromFlush &&
       session.status !== 'stopping' &&
       (event.tabId === undefined || this.dbg.isAttached(event.tabId))
     ) {
@@ -738,13 +737,9 @@ class Orchestrator {
   private async pause(): Promise<{ ok: boolean }> {
     const session = this.current;
     if (!session) return { ok: false };
-    // Flush frame console buffers before pausing (they lack fromFlush), then
-    // pause so flushed errors cannot trigger screenshots; requests carry
-    // fromFlush and are still saved by recordEvent.
+    // Flush frame console buffers before pausing (they lack fromFlush).
     this.frames.flushConsole();
     this.paused = true;
-    this.network.flushPendingErrors();
-    this.frames.flushPendingErrors();
     await this.setPointing(false);
     session.status = 'paused';
     // The offscreen doc may still be recording even when the flags are off

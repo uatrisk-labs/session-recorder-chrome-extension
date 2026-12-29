@@ -1500,4 +1500,102 @@ describe('FrameCaptureManager', () => {
       }
     }
   });
+
+  describe('seenWhilePaused for requests without a known start', () => {
+    it('saves nothing when response arrives in a pause, then resume, loadingFinished, and stop', () => {
+      frames.attach(1, 's-pay', { type: 'iframe', url: 'https://pay.test/' });
+      paused = true;
+      frames.handleEvent(1, 's-pay', 'Network.responseReceived', {
+        requestId: 'resp-in-pause',
+        hasExtraInfo: false,
+        response: { url: 'https://pay.test/api/resp-in-pause', status: 500, headers: {} },
+      });
+      paused = false;
+      frames.handleEvent(1, 's-pay', 'Network.loadingFinished', { requestId: 'resp-in-pause' });
+      vi.advanceTimersByTime(10_000);
+      frames.flushAll();
+
+      expect(emitted.filter((e) => e.type === 'net-request')).toHaveLength(0);
+    });
+
+    it('saves nothing when response arrives before pause and loadingFinished arrives in pause, then stop', () => {
+      frames.attach(1, 's-pay', { type: 'iframe', url: 'https://pay.test/' });
+      frames.handleEvent(1, 's-pay', 'Network.responseReceived', {
+        requestId: 'fin-in-pause',
+        hasExtraInfo: false,
+        response: { url: 'https://pay.test/api/fin-in-pause', status: 200, headers: {} },
+      });
+      paused = true;
+      frames.handleEvent(1, 's-pay', 'Network.loadingFinished', { requestId: 'fin-in-pause' });
+      vi.advanceTimersByTime(10_000);
+      frames.flushAll();
+
+      expect(emitted.filter((e) => e.type === 'net-request')).toHaveLength(0);
+    });
+
+    it('keeps pre-pause log entry data and drops a paused response when log arrives before pause', () => {
+      frames.attach(1, 's-pay', { type: 'iframe', url: 'https://pay.test/' });
+      frames.handleEvent(1, 's-pay', 'Log.entryAdded', {
+        entry: {
+          source: 'network',
+          level: 'error',
+          url: 'https://pay.test/api/log-then-pause',
+          text: 'Failed to load resource: the server responded with a status of 500 (Internal Server Error)',
+          networkRequestId: 'log-then-pause',
+          timestamp: minTs + 200,
+        },
+      });
+      paused = true;
+      frames.handleEvent(1, 's-pay', 'Network.responseReceived', {
+        requestId: 'log-then-pause',
+        hasExtraInfo: false,
+        response: {
+          url: 'https://pay.test/api/log-then-pause',
+          status: 502,
+          headers: { 'x-paused-marker': 'PAUSED_RESP_SECRET' },
+        },
+      });
+      paused = false;
+      frames.flushAll();
+
+      const nets = emitted
+        .filter((e) => e.type === 'net-request')
+        .map((e) => e.payload as NetRequestPayload);
+      expect(nets).toHaveLength(1);
+      expect(nets[0]).toMatchObject({
+        requestId: 'log-then-pause',
+        method: 'UNKNOWN',
+        partial: true,
+        status: 500,
+        url: 'https://pay.test/api/log-then-pause',
+        frame: 'https://pay.test',
+      });
+      expect(nets[0]!.responseHeaders).toEqual([]);
+      expect(JSON.stringify(nets[0])).not.toContain('PAUSED_RESP_SECRET');
+    });
+
+    it('saves once on stop when response arrives before pause and nothing else arrives', () => {
+      frames.attach(1, 's-pay', { type: 'iframe', url: 'https://pay.test/' });
+      frames.handleEvent(1, 's-pay', 'Network.responseReceived', {
+        requestId: 'only-resp-pre-pause',
+        hasExtraInfo: false,
+        response: { url: 'https://pay.test/api/only-resp', status: 200, headers: {} },
+      });
+      paused = true;
+      frames.flushAll();
+
+      const nets = emitted
+        .filter((e) => e.type === 'net-request')
+        .map((e) => e.payload as NetRequestPayload);
+      expect(nets).toHaveLength(1);
+      expect(nets[0]).toMatchObject({
+        requestId: 'only-resp-pre-pause',
+        method: 'UNKNOWN',
+        partial: true,
+        status: 200,
+        url: 'https://pay.test/api/only-resp',
+        frame: 'https://pay.test',
+      });
+    });
+  });
 });

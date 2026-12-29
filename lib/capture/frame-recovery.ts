@@ -14,7 +14,6 @@
  * | Normal finish (`loadingFinished`)         | Merge into `partial`, wait up to 5s, emit 1 record | Skip as `skipped-no-url`, emit none* |
  * | Failure (`loadingFailed`)                 | Merge into `partial`, wait up to 5s, emit 1 record | Skip as `skipped-no-url`, emit none* |
  * | 5s timer (partial, error, or ExtraInfo)   | Emit 1 record immediately (no second 5s timer)     | Skip as `skipped-no-url`, emit none* |
- * | Pause (`flushPendingErrors`)              | Emit 1 record if unfinished error or partial (ExtraInfo-blocked completed hops wait for their 5s timer); keep 200 pending | Emit none |
  * | Stop (`flushAll` / `flushOpen`)           | Emit 1 record immediately                          | Skip as `skipped-no-url`, emit none  |
  * | Frame close (`detach`)                    | Emit 1 record immediately                          | Skip as `skipped-no-url`, emit none  |
  * | Tab detach (`flushTab`)                   | Emit 1 record immediately                          | Skip as `skipped-no-url`, emit none  |
@@ -48,7 +47,7 @@ export interface RecoveryHttpSnapshot {
   failureReason?: string;
   frame?: string;
   at?: number;
-  receivedWhilePaused?: boolean;
+  seenWhilePaused?: boolean;
 }
 
 export interface FrameRecoveryDeps {
@@ -110,7 +109,7 @@ export class FrameRequestRecovery {
   constructor(private readonly deps: FrameRecoveryDeps) {}
 
   /**
-   * Register a pull callback so the 5s partial timer (or pause flush) can merge
+   * Register a pull callback so the 5s partial timer (or stop/detach flush) can merge
    * an HTTP response that is still waiting inside `NetworkCapturer`.
    */
   bindPendingHttp(fn: (requestId: string) => RecoveryHttpSnapshot | undefined): void {
@@ -189,16 +188,16 @@ export class FrameRequestRecovery {
 
   /**
    * Hand a missing-start HTTP hop from `NetworkCapturer` into recovery.
-   * When `flushNow` is true (timer expiry, stop, frame close, tab detach, or
-   * pause error flush), any recoverable request emits immediately instead of
-   * arming a second 5s timer.
+   * When `flushNow` is true (timer expiry, stop, frame close, or tab detach),
+   * any recoverable request emits immediately instead of arming a second 5s timer.
    */
   fromHttp(http: RecoveryHttpSnapshot, flushNow: boolean): HttpRecoveryResult {
     const { tabId, requestId } = http;
     const prev = this.states.get(requestId);
+    if (http.seenWhilePaused && prev?.kind === 'partial') return 'partial';
     if (
       (prev && prev.kind !== 'partial' && prev.kind !== 'skipped-no-url') ||
-      (http.receivedWhilePaused && this.deps.isPaused()) ||
+      http.seenWhilePaused ||
       this.deps.isDocumentRequest(tabId, requestId) ||
       (http.resourceType === 'Document' && http.loaderId === requestId) ||
       this.deps.isClaimedElsewhere(tabId, requestId)
