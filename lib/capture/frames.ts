@@ -25,9 +25,14 @@ interface Frame {
   console: ConsoleCapturer;
   /** Requests whose start was seen; the rest would have no known method. */
   started: Set<unknown>;
+  /** Requests and sockets that are never saved: a pause or the late join hid a part of them. */
+  dropped: Set<unknown>;
 }
 
 type Params = Record<string, unknown>;
+
+/** Content of a running download or socket. It is never recorded, so it may arrive during a pause. */
+const STREAMED = /^Network\.(dataReceived|eventSourceMessage|webSocketFrame)/;
 
 export class FrameCapture {
   private readonly frames = new Map<string, Frame>();
@@ -51,8 +56,7 @@ export class FrameCapture {
   handle(tabId: number, sessionId: string, method: string, params: Params): void {
     const frame = this.frames.get(sessionId) ?? this.add(sessionId);
     if (this.deps.paused()) {
-      // A request seen during a pause is dropped, also when it ends after the pause.
-      if (method !== 'Network.dataReceived') frame.started.delete(params.requestId);
+      if (method.startsWith('Network.') && !STREAMED.test(method)) frame.dropped.add(params.requestId);
       return;
     }
     if (method.startsWith('Network.')) {
@@ -102,13 +106,15 @@ export class FrameCapture {
   /** Bodies and socket text can hold payment or sign-in data, so they are left out. */
   private handleNetwork(tabId: number, frame: Frame, method: string, params: Params): void {
     if (method === 'Network.requestWillBeSent') {
+      // A redirect whose first part was not seen.
+      if (params.redirectResponse && !frame.started.has(params.requestId)) frame.dropped.add(params.requestId);
       frame.started.add(params.requestId);
       const request = { ...(params.request as Params), postData: undefined };
       frame.network.handle(tabId, method, { ...params, request });
       return;
     }
     if (method === 'Network.webSocketCreated') frame.started.add(params.requestId);
-    if (method.startsWith('Network.webSocketFrame')) return;
+    if (STREAMED.test(method)) return;
     // Extra headers can arrive before the start of their request.
     if (!method.endsWith('ExtraInfo') && !frame.started.has(params.requestId)) return;
     frame.network.handle(tabId, method, params);
@@ -117,16 +123,21 @@ export class FrameCapture {
   private add(sessionId: string): Frame {
     const { emit, getSettings, sessionStart } = this.deps;
     const noBody = () => Promise.reject(new Error('Bodies of cross-site iframes are not captured.'));
+    const dropped = new Set<unknown>();
     const frame: Frame = {
       network: new NetworkCapturer({
         send: noBody,
         storeBodyAsset: noBody,
-        emit,
+        // The only way out for requests and sockets, so nothing dropped can be saved.
+        emit: (raw) => {
+          if (!dropped.has((raw as RawEvent<'net-request'>).payload.requestId)) emit(raw);
+        },
         getSettings,
         sessionStart,
       }),
       console: new ConsoleCapturer(emit, getSettings),
       started: new Set(),
+      dropped,
     };
     this.frames.set(sessionId, frame);
     return frame;

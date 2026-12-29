@@ -126,6 +126,30 @@ describe('FrameCapture', () => {
     expect(requests().map((e) => e.payload.url)).toEqual(['https://pay.test/before']);
   });
 
+  it('never gives a redirect the status or headers of a hop from a pause', () => {
+    const headers = (hop: string) => ({ requestId: 'r', statusCode: 302, headers: { hop } });
+    const start = (url: string, redirect?: object) =>
+      net('A', 'requestWillBeSent', { requestId: 'r', request: { url, method: 'GET', headers: {} }, ...redirect });
+    paused = true;
+    start('https://pay.test/b');
+    paused = false;
+    net('A', 'requestWillBeSentExtraInfo', headers('b'));
+    net('A', 'responseReceivedExtraInfo', headers('b'));
+    start('https://pay.test/c', { redirectResponse: { status: 302, headers: {} }, redirectHasExtraInfo: true });
+    net('A', 'loadingFailed', { requestId: 'r', errorText: 'net::ERR_FAILED' });
+    expect(requests()).toEqual([]);
+  });
+
+  it('drops a socket that closes during a pause, but keeps one that only gets messages', () => {
+    for (const id of ['closed', 'open']) net('A', 'webSocketCreated', { requestId: id, url: `wss://pay.test/${id}` });
+    paused = true;
+    net('A', 'webSocketClosed', { requestId: 'closed' });
+    net('A', 'webSocketFrameReceived', { requestId: 'open', response: { opcode: 1, payloadData: 'SECRET' } });
+    paused = false;
+    frames.flushOpen();
+    expect(requests().map((e) => e.payload.url)).toEqual(['wss://pay.test/open']);
+  });
+
   it.each([
     ['the iframe goes away', () => frames.detach('A')],
     ['the recording stops', () => frames.flushOpen()],
