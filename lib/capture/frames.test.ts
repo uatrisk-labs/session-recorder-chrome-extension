@@ -111,7 +111,6 @@ describe('FrameCaptureManager', () => {
       response: { opcode: 1, payloadData: 'WS_BODY_SECRET' },
     });
     frames.flushAll();
-    await frames.waitForEmits();
 
     const serialized = JSON.stringify(emitted);
     expect(serialized).not.toContain('4242424242424242');

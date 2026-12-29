@@ -189,8 +189,6 @@ const WS_FRAME_TEXT_CAP = 2 * 1024;
 const WS_FRAME_CAP = 100;
 /** Wait after the last Network event before emitting an unfinished error response. */
 const UNFINISHED_ERROR_TIMEOUT_MS = 5_000;
-/** Maximum time stop waits for queued async emits (e.g. API-spec body stores). */
-const WAIT_FOR_EMITS_LIMIT_MS = 5_000;
 
 function isErrorStatus(status: number | undefined): boolean {
   return typeof status === 'number' && status >= 400;
@@ -271,6 +269,14 @@ export class NetworkCapturer {
     }
   }
 
+  /** Whether a request or socket with this ID has begun and is not yet emitted. */
+  isOpen(requestId: unknown): boolean {
+    return (
+      typeof requestId === 'string' &&
+      (this.pending.has(requestId) || this.httpChains.has(requestId))
+    );
+  }
+
   /** Drop all in-flight state and pending timers (e.g. between sessions). */
   reset(): void {
     for (const timer of this.timers.values()) clearTimeout(timer);
@@ -317,23 +323,6 @@ export class NetworkCapturer {
       } catch {
         /* keep flushing remaining requests */
       }
-    }
-  }
-
-  /** Wait once for async emits already queued when called, for at most 5 seconds. */
-  async waitForEmits(): Promise<void> {
-    if (this.emitQueue.size === 0) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, WAIT_FOR_EMITS_LIMIT_MS);
-    });
-    try {
-      await Promise.race([
-        Promise.allSettled([...this.emitQueue.values()]),
-        timeout,
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -1047,9 +1036,11 @@ export class NetworkCapturer {
     // Emission stays synchronous unless a full request body must be persisted
     // first (API-spec capture), or an earlier redirect hop with the same
     // requestId is still waiting on that store — then this hop queues behind it.
+    // Flushed responses (timer, stop, detach) emit at once so they never wait
+    // for storage; a large request body keeps its truncated inline copy only.
     const id = p.requestId;
     const prior = this.emitQueue.get(id);
-    if (!storeRequestBody && !prior) {
+    if (fromFlush || (!storeRequestBody && !prior)) {
       this.finishEmit(tabId, payload, at, fromFlush);
       return;
     }

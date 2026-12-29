@@ -112,6 +112,13 @@ const ALLOWED_WHILE_PAUSED: ReadonlySet<EventType> = new Set<EventType>([
   'file-attached',
 ]);
 
+/** Events that come from the debugger. */
+const DEEP_CAPTURE_TYPES: ReadonlySet<EventType> = new Set<EventType>([
+  'net-request',
+  'console',
+  'error',
+]);
+
 /** Console methods routed to the console capturer (everything else is Network.*). */
 const CONSOLE_METHODS = new Set<string>([
   'Runtime.consoleAPICalled',
@@ -234,7 +241,7 @@ class Orchestrator {
       emit: (raw) => this.recordEvent(raw),
       storeBodyAsset: this.storeBodyAsset,
       sessionStart: () => this.sessionStartEpoch,
-      isPaused: () => this.paused,
+      isPaused: () => this.paused || this.current?.status === 'stopping',
     });
 
     this.console = new ConsoleCapturer(
@@ -246,7 +253,7 @@ class Orchestrator {
       emit: (raw) => this.recordEvent(raw),
       getSettings: () => this.activeSettings(),
       sessionStart: () => this.sessionStartEpoch,
-      isPaused: () => this.paused,
+      isPaused: () => this.paused || this.current?.status === 'stopping',
       minTimestamp: () => this.frameMinTimestamp,
     });
 
@@ -273,6 +280,10 @@ class Orchestrator {
   init(): void {
     // CDP fan-out: one shared listener in DebuggerManager, routed here.
     this.dbg.onEvent((tabId, method, params) => {
+      // After Stop, only requests that began before it may still finish.
+      if (this.current?.status === 'stopping' && !this.network.isOpen(params.requestId)) {
+        return;
+      }
       this.frames.noteMainEvent(tabId, method, params);
       if (method.startsWith('Network.')) {
         this.network.handle(tabId, method, params);
@@ -342,6 +353,16 @@ class Orchestrator {
       this.paused &&
       !ALLOWED_WHILE_PAUSED.has(type) &&
       !(type === 'net-request' && raw.fromFlush === true)
+    ) {
+      return undefined;
+    }
+
+    // After Stop, drop page activity. New requests and console messages are
+    // stopped where they arrive, so that earlier ones can still be saved here.
+    if (
+      session.status === 'stopping' &&
+      !ALLOWED_WHILE_PAUSED.has(type) &&
+      !DEEP_CAPTURE_TYPES.has(type)
     ) {
       return undefined;
     }
@@ -670,8 +691,6 @@ class Orchestrator {
     // responses (main page + cross-site frames) before disposing the writer.
     this.network.flushOpen();
     this.frames.flushAll();
-    await this.network.waitForEmits();
-    await this.frames.waitForEmits();
 
     await this.writer?.flush().catch(() => {});
     this.writer?.dispose();

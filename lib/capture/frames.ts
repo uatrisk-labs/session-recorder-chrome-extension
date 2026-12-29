@@ -254,6 +254,8 @@ export class FrameCaptureManager {
   ): void {
     const session = this.sessions.get(sessionId);
     if (!session || session.tabId !== tabId) return;
+    // After Stop, only requests that began before it may still finish.
+    if (this.stopping && !session.network.isOpen(params.requestId)) return;
 
     if (method === 'Runtime.executionContextCreated') {
       const ctx = params.context as { origin?: unknown; auxData?: { isDefault?: unknown } } | undefined;
@@ -373,13 +375,6 @@ export class FrameCaptureManager {
     for (const session of Array.from(this.sessions.values())) {
       this.flushSession(session);
     }
-  }
-
-  /** Resolve once all queued async emits across tracked frames settle. */
-  async waitForEmits(): Promise<void> {
-    await Promise.allSettled(
-      Array.from(this.sessions.values(), (s) => s.network.waitForEmits()),
-    );
   }
 
   /** Clear all frame sessions, timers, warnings, and per-recording counters. */
