@@ -12,7 +12,7 @@
  * are cloned before sorting), no global mutable state.
  */
 
-import { checkedState, isDictatedSpeech } from '@/lib/session/events';
+import { checkedState, frameNote, isDictatedSpeech } from '@/lib/session/events';
 import type {
   AnnotationShape,
   AssetMeta,
@@ -353,15 +353,17 @@ function renderEvent(
       const p = e.payload;
       const repeat = p.repeat && p.repeat > 1 ? ` (×${p.repeat})` : '';
       const src = p.source ? ` @ ${p.source}` : '';
-      lines.push(`${clock} console.${p.level}${repeat}${src}`);
+      const note = frameNote(p);
+      lines.push(`${clock} console.${p.level}${repeat}${src}${note ? ` [${note}]` : ''}`);
       pushFenced(lines, p.text);
       break;
     }
     case 'error': {
       const p = e.payload;
       const repeat = p.repeat && p.repeat > 1 ? ` (×${p.repeat})` : '';
+      const note = frameNote(p);
       lines.push('');
-      lines.push(`⚠ **ERROR ${clock}**${repeat} (${p.origin}) ${oneLine(p.message)}`);
+      lines.push(`⚠ **ERROR ${clock}**${repeat} (${p.origin}) ${oneLine(p.message)}${note ? ` [${note}]` : ''}`);
       if (p.stack) pushFenced(lines, p.stack);
       lines.push('');
       break;
@@ -469,8 +471,9 @@ function renderNetRequest(
       : '—';
   const path = urlPath(p.url);
   const ws = p.websocket ? ' [ws]' : '';
+  const note = frameNote(p);
   lines.push('');
-  lines.push(`${clock} 🌐 ${status} ${p.method} ${escapeInline(path)}${ws}`);
+  lines.push(`${clock} 🌐 ${status} ${p.method} ${escapeInline(path)}${ws}${note ? ` [${note}]` : ''}`);
 
   // Collapsed repeated requests take precedence — the body was thrown away.
   if (p.collapsed) {
@@ -606,8 +609,9 @@ function renderAppendices(
     for (const e of nets) {
       const p = e.payload;
       const status = p.failed ? 'FAIL' : p.status != null ? String(p.status) : '—';
+      const note = frameNote(p);
       lines.push(
-        `- [${formatClock(e.t)}] ${status} ${p.method} ${escapeInline(p.url)}`,
+        `- [${formatClock(e.t)}] ${status} ${p.method} ${escapeInline(p.url)}${note ? ` [${note}]` : ''}`,
       );
     }
   }
@@ -618,12 +622,14 @@ function renderAppendices(
     lines.push('');
     const dump = consoles.map((e) => {
       const stamp = `[${formatClock(e.t)}]`;
+      const note = frameNote(e.payload);
+      const frame = note ? ` [${note}]` : '';
       if (e.type === 'error') {
-        return `${stamp} ERROR (${e.payload.origin}) ${oneLine(e.payload.message)}`;
+        return `${stamp} ERROR (${e.payload.origin}) ${oneLine(e.payload.message)}${frame}`;
       }
       const repeat =
         e.payload.repeat && e.payload.repeat > 1 ? ` (×${e.payload.repeat})` : '';
-      return `${stamp} ${e.payload.level}${repeat}: ${oneLine(e.payload.text)}`;
+      return `${stamp} ${e.payload.level}${repeat}: ${oneLine(e.payload.text)}${frame}`;
     });
     pushFenced(lines, dump.join('\n'));
   }

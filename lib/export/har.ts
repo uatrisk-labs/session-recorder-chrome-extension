@@ -4,6 +4,7 @@
  */
 
 import { version } from '@/package.json';
+import { frameNote } from '@/lib/session/events';
 import type {
   NetBody,
   NetHeader,
@@ -35,10 +36,12 @@ function entry(session: Session, t: number, p: NetRequestPayload): object {
   const httpVersion = harHttpVersion(p.protocol);
   const request = body(p.requestBody, header(p.requestHeaders, 'content-type'));
   const response = body(p.responseBody, p.mime);
+  const frame = frameNote(p);
   const collapsed =
     p.collapsed &&
     `Shown once for ${p.collapsed.count} similar requests ` +
       `(statuses: ${p.collapsed.statuses.join(', ')}).`;
+  const comment = [frame, collapsed].filter(Boolean).join(' ');
 
   return {
     startedDateTime: new Date(started).toISOString(),
@@ -90,7 +93,7 @@ function entry(session: Session, t: number, p: NetRequestPayload): object {
         data: f.text ?? '',
       })),
     }),
-    ...(collapsed && { comment: collapsed }),
+    ...(comment && { comment }),
   };
 }
 

@@ -44,7 +44,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { formatClock } from '@/lib/export/markdown';
-import { assertNever, checkedState } from '@/lib/session/events';
+import { assertNever, checkedState, frameNote } from '@/lib/session/events';
 import { feedEvents, type FeedFilter, type FeedLane, type LiveFeed } from '@/lib/session/live-feed';
 import type { SessionEvent } from '@/lib/session/types';
 import { useSidepanel } from '../store';
@@ -518,6 +518,7 @@ function visualFor(e: SessionEvent): Visual {
         Icon: Globe,
         label: truncate(`${p.method} ${pathOf(p.url)}`, 44),
         meta: p.failed ? 'failed' : netMeta(p.status, p.timing?.durationMs),
+        sub: frameNote(p),
         tone: bad ? 'error' : 'default',
       };
     }
@@ -527,6 +528,7 @@ function visualFor(e: SessionEvent): Visual {
       return {
         Icon: Terminal,
         label: truncate(p.text + repeat),
+        sub: frameNote(p),
         tone: p.level === 'error' ? 'error' : 'muted',
       };
     }
@@ -534,6 +536,7 @@ function visualFor(e: SessionEvent): Visual {
       return {
         Icon: AlertCircle,
         label: truncate(e.payload.message, 44),
+        sub: frameNote(e.payload),
         tone: 'error',
       };
     case 'screenshot':

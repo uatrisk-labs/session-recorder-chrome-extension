@@ -35,3 +35,31 @@ it('links notes and markers with repeated timestamps and preserves their links a
   document.querySelector<HTMLButtonElement>('button[title="Minimal"]')!.click();
   expect(anchors().map((anchor) => anchor.hash)).toEqual(targets);
 });
+
+it('shows iframe notes on requests, console lines, and errors in the HTML report', async () => {
+  const fixture = new SessionBuilder()
+    .net('UNKNOWN', 'https://pay.test/charge', { status: 500 })
+    .consoleLog('error', 'frame console')
+    .error('opaque error')
+    .build();
+  const net = fixture.events.find((e) => e.type === 'net-request')!;
+  net.payload.frame = 'https://pay.test';
+  net.payload.partial = true;
+  const con = fixture.events.find((e) => e.type === 'console')!;
+  con.payload.frame = 'https://pay.test';
+  const err = fixture.events.find((e) => e.type === 'error')!;
+  err.payload.frame = 'unknown';
+
+  vi.mocked(getSession).mockResolvedValue(fixture.session);
+  vi.mocked(getEvents).mockResolvedValue(fixture.events);
+  vi.mocked(getAssets).mockResolvedValue([]);
+
+  await import('@/entrypoints/report/main');
+  await vi.waitFor(() => expect(document.querySelector('.r-net')).not.toBeNull());
+  expect(document.querySelector('.r-net__note')?.textContent).toBe(
+    'iframe https://pay.test, request details not captured',
+  );
+  const texts = Array.from(document.querySelectorAll('.r-row .r-txt')).map((n) => n.textContent);
+  expect(texts).toContain('frame console [iframe https://pay.test]');
+  expect(texts).toContain('opaque error [iframe (origin unknown)]');
+});

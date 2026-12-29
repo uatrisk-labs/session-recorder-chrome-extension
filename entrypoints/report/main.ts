@@ -17,7 +17,7 @@ import {
   collapseRepeatedRequests,
   dropStaticAssets,
 } from '@/lib/export/trimmer';
-import { checkedState, isDictatedSpeech } from '@/lib/session/events';
+import { checkedState, frameNote, isDictatedSpeech } from '@/lib/session/events';
 import type { TrimContext } from '@/lib/export/trimmer';
 import { buildBundle } from '@/lib/export/bundle';
 import { captionsFor, narrationTranscript } from '@/lib/export/captions';
@@ -332,14 +332,16 @@ function eventNode(e: SessionEvent, mediaUrls: Map<string, string>): HTMLElement
       return netRow(e.payload, e);
     case 'console': {
       const p = e.payload;
+      const note = frameNote(p);
       row.className = 'r-row' + (p.level === 'error' ? ' r-err' : ' r-muted');
-      row.append(clockOf(e), tag(p.level === 'error' ? 'error' : 'log'), el('span', 'r-txt', p.text));
+      row.append(clockOf(e), tag(p.level === 'error' ? 'error' : 'log'), el('span', 'r-txt', p.text + (note ? ` [${note}]` : '')));
       return row;
     }
     case 'error': {
       const rep = e.payload.repeat && e.payload.repeat > 1 ? ` (×${e.payload.repeat})` : '';
+      const note = frameNote(e.payload);
       row.className = 'r-row r-err';
-      row.append(clockOf(e), tag('error'), el('span', 'r-txt', e.payload.message + rep));
+      row.append(clockOf(e), tag('error'), el('span', 'r-txt', e.payload.message + rep + (note ? ` [${note}]` : '')));
       return row;
     }
     case 'screenshot':
@@ -388,6 +390,8 @@ function netRow(p: NetRequestPayload, e: SessionEvent): HTMLElement {
   const status = p.failed ? 'failed' : netMeta(p.status, p.timing?.durationMs);
   if (status) line.appendChild(el('span', 'r-net__status', status));
   row.appendChild(line);
+  const note = frameNote(p);
+  if (note) row.appendChild(el('div', 'r-net__note', note));
   if (p.collapsed) {
     row.appendChild(el('div', 'r-net__note', `(×${p.collapsed.count} similar, statuses ${p.collapsed.statuses.join(', ')})`));
   } else if (p.bodyShape) {

@@ -177,4 +177,35 @@ describe('summary providers', () => {
     expect(body.messages[0].content).toContain('Annotations are the primary');
     expect(body.messages[1].content).toBe('Annotation: Add help');
   });
+  it('includes frame notes in diagnostics and groups main and iframe errors separately', () => {
+    const builder = new SessionBuilder();
+    builder.error('Same failure');
+    builder.error('Same failure');
+    builder.consoleLog('error', 'Same console');
+    builder.consoleLog('error', 'Same console');
+    builder.net('UNKNOWN', 'https://pay.test/charge?secret=1', { status: 500 });
+    builder.error('Opaque failure');
+    const data = builder.build();
+    const errs = data.events.filter((e) => e.type === 'error');
+    const cons = data.events.filter((e) => e.type === 'console');
+    const net = data.events.find((e) => e.type === 'net-request')!;
+    errs[1]!.payload.frame = 'https://pay.test';
+    errs[2]!.payload.frame = 'unknown';
+    cons[1]!.payload.frame = 'https://pay.test';
+    net.payload.frame = 'https://pay.test';
+    net.payload.partial = true;
+
+    const evidence = summaryEvidence(data.session, data.events, []);
+    const diagnostics = evidence.slice(evidence.indexOf('BACKGROUND DIAGNOSTICS'));
+    expect(diagnostics).toContain('Same failure\n');
+    expect(diagnostics).toContain('Same failure [iframe https://pay.test]');
+    expect(diagnostics).toContain('Same console\n');
+    expect(diagnostics).toContain('Same console [iframe https://pay.test]');
+    expect(diagnostics).toContain(
+      'UNKNOWN https://pay.test/charge: 500 [iframe https://pay.test, request details not captured]',
+    );
+    expect(diagnostics).toContain('Opaque failure [iframe (origin unknown)]');
+    expect(diagnostics).not.toContain('secret=1');
+    expect(diagnostics).not.toContain('repeated 2 times');
+  });
 });

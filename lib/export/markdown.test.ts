@@ -20,6 +20,7 @@ import { makeDefaultSettings } from '@/lib/session/settings';
 import { scoreEvent } from '@/lib/session/events';
 import { formatClock, renderManifest, renderReport } from './markdown';
 import type { RenderInput } from './markdown';
+import { applyLevel } from './trimmer';
 
 const SESSION_ID = 'sess_test';
 const SHOT_ASSET = 'asset_shot_1';
@@ -650,5 +651,88 @@ describe('renderManifest', () => {
     });
     expect(md).toContain('video/001-0006.webm');
     expect(md).toContain('Video segment (video/webm)');
+  });
+});
+
+describe('cross-site iframe notes in report.md', () => {
+  it('labels iframe errors and console messages separately from main-page duplicates at L0-L3', () => {
+    const input = buildSession();
+    const events: SessionEvent[] = [
+      ev({ t: 1000, tabId: 1, type: 'console', payload: { level: 'error', text: 'Same console' } }),
+      ev({ t: 1100, tabId: 1, type: 'console', payload: { level: 'error', text: 'Same console', frame: 'https://pay.test' } }),
+      ev({ t: 2000, tabId: 1, type: 'error', payload: { origin: 'exception', message: 'Same error' } }),
+      ev({ t: 2100, tabId: 1, type: 'error', payload: { origin: 'exception', message: 'Same error', frame: 'https://pay.test' } }),
+    ];
+    const ctx = { assetsById: new Map<string, AssetMeta>(), settings: input.session.settings };
+
+    for (const level of ['L0', 'L1', 'L2', 'L3'] as const) {
+      const md = renderReport({
+        ...input,
+        level,
+        events: applyLevel(events, level, ctx),
+      });
+      expect(md, `${level} main console`).toContain('[00:01] console.error\n```\nSame console\n```');
+      expect(md, `${level} iframe console`).toContain('[00:01] console.error [iframe https://pay.test]\n```\nSame console\n```');
+      expect(md, `${level} main error`).toContain('⚠ **ERROR [00:02]** (exception) Same error\n');
+      expect(md, `${level} iframe error`).toContain('⚠ **ERROR [00:02]** (exception) Same error [iframe https://pay.test]\n');
+      expect(md, `${level} appendix main error`).toContain('[00:02] ERROR (exception) Same error\n');
+      expect(md, `${level} appendix iframe error`).toContain('[00:02] ERROR (exception) Same error [iframe https://pay.test]');
+      expect(md, `${level} appendix main console`).toContain('[00:01] error: Same console\n');
+      expect(md, `${level} appendix iframe console`).toContain('[00:01] error: Same console [iframe https://pay.test]\n');
+    }
+  });
+
+  it('shows partial 500 and unknown frame notes in timeline and both appendices', () => {
+    const input = buildSession();
+    const events: SessionEvent[] = [
+      ev({
+        t: 1000,
+        tabId: 1,
+        type: 'net-request',
+        payload: {
+          requestId: 'p1',
+          method: 'UNKNOWN',
+          url: 'https://pay.test/charge',
+          status: 500,
+          requestHeaders: [],
+          responseHeaders: [],
+          responseBody: { present: false },
+          frame: 'https://pay.test',
+          partial: true,
+        },
+      }),
+      ev({
+        t: 2000,
+        tabId: 1,
+        type: 'net-request',
+        payload: {
+          requestId: 'u1',
+          method: 'GET',
+          url: 'https://opaque.test/ping',
+          status: 200,
+          requestHeaders: [],
+          responseHeaders: [],
+          frame: 'unknown',
+        },
+      }),
+      ev({ t: 3000, tabId: 1, type: 'console', payload: { level: 'warn', text: 'opaque warn', frame: 'unknown' } }),
+      ev({ t: 4000, tabId: 1, type: 'error', payload: { origin: 'exception', message: 'opaque err', frame: 'unknown' } }),
+    ];
+    const md = renderReport({ ...input, events });
+    expect(md).toContain('[00:01] 🌐 500 UNKNOWN /charge [iframe https://pay.test, request details not captured]');
+    expect(md).toContain('- [00:01] 500 UNKNOWN https://pay.test/charge [iframe https://pay.test, request details not captured]');
+    expect(md).toContain('[00:02] 🌐 200 GET /ping [iframe (origin unknown)]');
+    expect(md).toContain('- [00:02] 200 GET https://opaque.test/ping [iframe (origin unknown)]');
+    expect(md).toContain('[00:03] console.warn [iframe (origin unknown)]');
+    expect(md).toContain('[00:03] warn: opaque warn [iframe (origin unknown)]');
+    expect(md).toContain('⚠ **ERROR [00:04]** (exception) opaque err [iframe (origin unknown)]');
+    expect(md).toContain('[00:04] ERROR (exception) opaque err [iframe (origin unknown)]');
+  });
+
+  it('keeps a session without iframes free of iframe notes', () => {
+    const input = buildSession();
+    const md = renderReport(input);
+    expect(md).not.toContain('iframe');
+    expect(md).not.toContain('request details not captured');
   });
 });

@@ -1,5 +1,6 @@
 import { applyLevel } from '@/lib/export/trimmer';
 import { formatClock, renderReport } from '@/lib/export/markdown';
+import { frameNote } from '@/lib/session/events';
 import type { AssetMeta, Session, SessionEvent } from '@/lib/session/types';
 import { runProoflineAi, recordedEvidence } from '@/lib/proofline/ai';
 import type { SharingSettings } from './settings';
@@ -73,6 +74,8 @@ function compactDiagnostics(events: SessionEvent[]): string {
       message = `${event.payload.method} ${url}: ${event.payload.status ?? 'failed'}`;
     } else continue;
     // CSP messages often differ only in a generated script hash.
+    const note = frameNote(event.payload);
+    if (note) message = `${message} [${note}]`;
     message = message.replace(/sha(?:256|384|512)-[A-Za-z0-9+/=_-]+/g, '[script hash]').replace(/\s+/g, ' ').trim();
     const existing = groups.get(message);
     if (existing) existing.count += count;

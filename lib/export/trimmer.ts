@@ -193,9 +193,10 @@ export function collapseRepeatedRequests(): Transform {
     const groupIndices = new Map<string, number[]>();
     events.forEach((e, i) => {
       if (isProtected(e) || !isNetRequest(e)) return;
-      const key = `${e.payload.method.toUpperCase()} ${normalizePath(
+      const baseKey = `${e.payload.method.toUpperCase()} ${normalizePath(
         e.payload.url,
       )}`;
+      const key = e.payload.frame ? `${baseKey} [${e.payload.frame}]` : baseKey;
       const arr = groupIndices.get(key);
       if (arr) arr.push(i);
       else groupIndices.set(key, [i]);
@@ -422,6 +423,7 @@ export function dedupConsole(): Transform {
         if (
           pending &&
           pending.tabId === e.tabId &&
+          pending.payload.frame === e.payload.frame &&
           pending.payload.source === e.payload.source &&
           pending.payload.level === e.payload.level &&
           pending.payload.text === e.payload.text

@@ -81,3 +81,33 @@ describe('Timeline lane with dropped events', () => {
     expect(host.textContent).toMatch(/3 older notes? .*recording/i);
   });
 });
+
+describe('Timeline iframe notes', () => {
+  it('shows frame notes in the sub line for request, console, and error rows', () => {
+    const events: SessionEvent[] = [
+      {
+        id: 'n1', sessionId: 's', t: 1000, type: 'net-request', importance: 80,
+        payload: {
+          requestId: 'r1', method: 'UNKNOWN', url: 'https://pay.test/charge',
+          status: 500, requestHeaders: [], responseHeaders: [],
+          frame: 'https://pay.test', partial: true,
+        },
+      },
+      {
+        id: 'c1', sessionId: 's', t: 2000, type: 'console', importance: 85,
+        payload: { level: 'error', text: 'frame console', frame: 'https://pay.test' },
+      },
+      {
+        id: 'e2', sessionId: 's', t: 3000, type: 'error', importance: 85,
+        payload: { message: 'opaque boom', origin: 'exception', frame: 'unknown' },
+      },
+    ];
+    render([7], events);
+    const subs = [...host.querySelectorAll('.tl-sub')].map((el) => el.textContent);
+    expect(subs).toEqual([
+      'iframe https://pay.test, request details not captured',
+      'iframe https://pay.test',
+      'iframe (origin unknown)',
+    ]);
+  });
+});
