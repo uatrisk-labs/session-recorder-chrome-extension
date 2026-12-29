@@ -177,4 +177,51 @@ describe('summary providers', () => {
     expect(body.messages[0].content).toContain('Annotations are the primary');
     expect(body.messages[1].content).toBe('Annotation: Add help');
   });
+  it('includes frame notes in diagnostics and groups main and iframe errors separately', () => {
+    const builder = new SessionBuilder();
+    builder.error('Same failure');
+    builder.error('Same failure');
+    builder.consoleLog('error', 'Same console');
+    builder.consoleLog('error', 'Same console');
+    builder.net('UNKNOWN', 'https://pay.test/charge?secret=1', { status: 500 });
+    builder.error('Opaque failure');
+    const data = builder.build();
+    const errs = data.events.filter((e) => e.type === 'error');
+    const cons = data.events.filter((e) => e.type === 'console');
+    const net = data.events.find((e) => e.type === 'net-request')!;
+    errs[1]!.payload.frame = 'https://pay.test';
+    errs[2]!.payload.frame = 'unknown';
+    cons[1]!.payload.frame = 'https://pay.test';
+    net.payload.frame = 'https://pay.test';
+    net.payload.partial = true;
+
+    const evidence = summaryEvidence(data.session, data.events, []);
+    const diagnostics = evidence.slice(evidence.indexOf('BACKGROUND DIAGNOSTICS'));
+    expect(diagnostics).toContain('Same failure\n');
+    expect(diagnostics).toContain('[iframe https://pay.test] Same failure');
+    expect(diagnostics).toContain('Same console\n');
+    expect(diagnostics).toContain('[iframe https://pay.test] Same console');
+    expect(diagnostics).toContain(
+      '[iframe https://pay.test, request details not captured] UNKNOWN https://pay.test/charge: 500',
+    );
+    expect(diagnostics).toContain('[iframe (origin unknown)] Opaque failure');
+    expect(diagnostics).not.toContain('secret=1');
+    expect(diagnostics).not.toContain('repeated 2 times');
+  });
+  it('keeps the source iframe on a 400-character error separate from the main-page duplicate', () => {
+    const longMsg = `Boom ${'x'.repeat(395)}`;
+    const builder = new SessionBuilder();
+    builder.error(longMsg);
+    builder.error(longMsg);
+    const data = builder.build();
+    const errs = data.events.filter((e) => e.type === 'error');
+    errs[1]!.payload.frame = 'https://pay.test';
+
+    const evidence = summaryEvidence(data.session, data.events, []);
+    const diagnostics = evidence.slice(evidence.indexOf('BACKGROUND DIAGNOSTICS'));
+    const lines = diagnostics.split('\n').slice(2);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).not.toContain('iframe');
+    expect(lines[1]).toContain('[iframe https://pay.test] Boom ');
+  });
 });

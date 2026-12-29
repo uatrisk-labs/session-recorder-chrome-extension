@@ -15,6 +15,13 @@ export function checkedState(p: InputPayload): 'checked' | 'unchecked' | undefin
   return p.checked ? 'checked' : 'unchecked';
 }
 
+/** Source label for events captured inside a cross-site iframe. */
+export function frameNote(p: { frame?: string; partial?: boolean }): string | undefined {
+  if (!p.frame) return undefined;
+  const source = p.frame === 'unknown' ? 'iframe (origin unknown)' : `iframe ${p.frame}`;
+  return p.partial ? `${source}, request details not captured` : source;
+}
+
 /**
  * Static importance baseline per event type. Higher = more likely to survive
  * trimming. Payload-aware adjustments happen in `scoreEvent`.

@@ -22,6 +22,7 @@ import type {
 import { API_SPEC_BODY_CAP_BYTES } from '@/lib/session/settings';
 import { isApiIsh } from '@/lib/export/openapi';
 import { redactBody, redactHeaders, redactUrl } from './redaction';
+import type { FrameRequestRecovery, RecoveryHttpSnapshot } from './frame-recovery';
 
 /** Injected collaborators; see docs/internal-api.md §lib/capture/network.ts. */
 export interface NetworkDeps {
@@ -44,6 +45,20 @@ export interface NetworkDeps {
   sessionStart: () => number;
   /** True while recording is paused; avoids storing paused state twice. */
   isPaused?: () => boolean;
+  /** Current origin of the cross-site iframe (or `'unknown'`); omitted for the main page. */
+  frame?: () => string | undefined;
+  /** Resolve a per-hop origin when `requestWillBeSent` arrives (e.g. a frame's own Document request). */
+  frameForRequest?: (
+    url: string | undefined,
+    resourceType: string | undefined,
+    frameId: string | undefined,
+  ) => string | undefined;
+  /** Never read/store request, response, or WebSocket bodies (cross-site iframe privacy). */
+  omitBodies?: boolean;
+  /** Emit completed hops blocked on missing ExtraInfo after this delay (ms); unset on the main page. */
+  flushCompletedAfterMs?: number;
+  /** Cross-site frame partial-request recovery; unset on the main page. */
+  recovery?: FrameRequestRecovery;
 }
 
 /** In-flight accumulation for a single request or WebSocket. */
@@ -79,6 +94,15 @@ interface PartialRequest {
   redirected?: boolean;
   /** True while onLoadingFinished awaits getResponseBody, preventing flush paths from double-emitting it. */
   finishing?: boolean;
+  /** True after Network.requestWillBeSent was seen for this hop; lets frame capture skip mid-flight starts. */
+  hasRequestStart?: boolean;
+  /** True after Network.webSocketCreated was seen; lets frame capture skip sockets opened before attach. */
+  hasSocketStart?: boolean;
+  /** Frame origin snapshotted when this hop's request started, so later navigations cannot relabel it. */
+  frameOrigin?: string;
+  /** CDP loaderId / frameId (used to detect a frame's own Document request without its parent event). */
+  loaderId?: string;
+  frameId?: string;
   completed?: { tabId: number; extra: RequestCompletion };
 }
 
@@ -182,6 +206,7 @@ export class NetworkCapturer {
   private readonly pending = new Map<string, PartialRequest>();
   private readonly httpChains = new Map<string, HttpChain>();
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly timerModes = new Map<string, 'error' | 'completed'>();
   /** Request IDs already emitted by a timer or flush, so late CDP events cannot duplicate them or leak state. */
   private readonly flushed = new Set<string>();
   /** Last in-flight emit per requestId, so redirect hops sharing one id emit in order. */
@@ -189,7 +214,9 @@ export class NetworkCapturer {
   /** Bumped on reset so deferred emits from a previous recording are dropped. */
   private generation = 0;
 
-  constructor(private readonly deps: NetworkDeps) {}
+  constructor(private readonly deps: NetworkDeps) {
+    deps.recovery?.bindPendingHttp((requestId) => this.takePendingHttpForRecovery(requestId));
+  }
 
   /** Route a `Network.*` CDP event. Never throws. */
   handle(tabId: number, method: string, params: Record<string, unknown>): void {
@@ -254,10 +281,12 @@ export class NetworkCapturer {
   reset(): void {
     for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
+    this.timerModes.clear();
     this.flushed.clear();
     this.pending.clear();
     this.httpChains.clear();
     this.emitQueue.clear();
+    this.deps.recovery?.reset();
     this.generation++;
   }
 
@@ -278,11 +307,13 @@ export class NetworkCapturer {
       }
     }
     this.flushChains({});
+    this.deps.recovery?.flush();
   }
 
   /** Emit completed and unfinished HTTP responses belonging to a tab that just detached. */
   flushTab(tabId: number): void {
     this.flushChains({ tabId });
+    this.deps.recovery?.flush(tabId);
   }
 
   private flushChains(opts: { tabId?: number }): void {
@@ -322,6 +353,8 @@ export class NetworkCapturer {
 
     const p = this.ensureHttp(requestId);
     p.tabId = tabId;
+    p.hasRequestStart = true;
+    this.deps.recovery?.noteStart(tabId, requestId);
 
     const request = asRecord(params.request);
     if (request) {
@@ -340,6 +373,13 @@ export class NetworkCapturer {
 
     const type = asString(params.type);
     if (type) p.resourceType = type;
+
+    const resolvedFrame = this.deps.frameForRequest?.(
+      p.url,
+      p.resourceType,
+      asString(params.frameId),
+    );
+    if (resolvedFrame) p.frameOrigin = resolvedFrame;
 
     const wallTime =
       typeof params.wallTime === 'number' && params.wallTime > 0
@@ -368,7 +408,15 @@ export class NetworkCapturer {
     p.responseAt ??= Date.now();
 
     const response = asRecord(params.response);
-    if (response) applyResponse(p, response);
+    if (response) {
+      const respUrl = asString(response.url);
+      if (this.deps.recovery && respUrl && !p.url) p.url = respUrl;
+      applyResponse(p, response);
+    }
+    const loaderId = asString(params.loaderId);
+    if (loaderId) p.loaderId = loaderId;
+    const frameId = asString(params.frameId);
+    if (frameId) p.frameId = frameId;
     const type = asString(params.type);
     if (type) p.resourceType = type;
     this.drainHttp(requestId);
@@ -404,9 +452,15 @@ export class NetworkCapturer {
     try {
       const requestId = asString(params.requestId);
       if (!requestId || this.flushed.has(requestId)) return;
-      this.clearErrorTimer(requestId);
       const p = this.pending.get(requestId);
-      if (!p) return;
+      if (!p) {
+        if (this.deps.recovery && !this.httpChains.get(requestId)?.hops.length) {
+          this.clearRequestMaps(requestId);
+          this.deps.recovery.onOrphanHttpTermination(requestId);
+        }
+        return;
+      }
+      this.clearErrorTimer(requestId);
       this.pending.delete(requestId);
       p.finishing = true;
 
@@ -421,28 +475,32 @@ export class NetworkCapturer {
         );
       }
 
-      const settings = this.deps.getSettings();
       let responseBody: NetBody;
-      try {
-        const res = await this.deps.send(tabId, 'Network.getResponseBody', {
-          requestId,
-        });
-        // Reset can happen during the fetch. Do not persist an old body into
-        // the new recording before completeHttp gets a chance to drop it.
-        if (!this.httpChains.get(requestId)?.hops.includes(p)) return;
-        const rawText = asString(res.body) ?? '';
-        const base64 = res.base64Encoded === true;
-        responseBody = await this.buildResponseBody(
-          rawText,
-          base64,
-          p.respHeaders,
-          p.mime,
-          settings,
-          this.wantsFullApiBody(p, settings),
-        );
-      } catch {
-        // Body was evicted (or the tab detached) before we could read it.
+      if (this.deps.omitBodies) {
         responseBody = { present: false };
+      } else {
+        const settings = this.deps.getSettings();
+        try {
+          const res = await this.deps.send(tabId, 'Network.getResponseBody', {
+            requestId,
+          });
+          // Reset can happen during the fetch. Do not persist an old body into
+          // the new recording before completeHttp gets a chance to drop it.
+          if (!this.httpChains.get(requestId)?.hops.includes(p)) return;
+          const rawText = asString(res.body) ?? '';
+          const base64 = res.base64Encoded === true;
+          responseBody = await this.buildResponseBody(
+            rawText,
+            base64,
+            p.respHeaders,
+            p.mime,
+            settings,
+            this.wantsFullApiBody(p, settings),
+          );
+        } catch {
+          // Body was evicted (or the tab detached) before we could read it.
+          responseBody = { present: false };
+        }
       }
 
       this.completeHttp(tabId, p, { responseBody });
@@ -457,9 +515,15 @@ export class NetworkCapturer {
   ): void {
     const requestId = asString(params.requestId);
     if (!requestId || this.flushed.has(requestId)) return;
-    this.clearErrorTimer(requestId);
     const p = this.pending.get(requestId);
-    if (!p) return;
+    if (!p) {
+      if (this.deps.recovery && !this.httpChains.get(requestId)?.hops.length) {
+        this.clearRequestMaps(requestId);
+        this.deps.recovery.onOrphanHttpTermination(requestId);
+      }
+      return;
+    }
+    this.clearErrorTimer(requestId);
     if (!p.hasResponse) {
       p.responseAt ??= Date.now();
     }
@@ -472,6 +536,7 @@ export class NetworkCapturer {
     this.clearErrorTimer(requestId);
     const timer = setTimeout(() => {
       this.timers.delete(requestId);
+      this.timerModes.delete(requestId);
       try {
         this.flushChain(requestId, { errorsOnly: true });
       } catch {
@@ -479,10 +544,30 @@ export class NetworkCapturer {
       }
     }, UNFINISHED_ERROR_TIMEOUT_MS);
     this.timers.set(requestId, timer);
+    this.timerModes.set(requestId, 'error');
+  }
+
+  private armCompletedTimer(requestId: string): void {
+    const delay = this.deps.flushCompletedAfterMs;
+    if (delay === undefined) return;
+    this.clearErrorTimer(requestId);
+    const timer = setTimeout(() => {
+      this.timers.delete(requestId);
+      this.timerModes.delete(requestId);
+      try {
+        this.flushChain(requestId, { completedOnly: true });
+      } catch {
+        /* never let a single bad record throw out of the timer callback */
+      }
+    }, delay);
+    this.timers.set(requestId, timer);
+    this.timerModes.set(requestId, 'completed');
   }
 
   private resetErrorTimer(requestId: string): void {
-    if (this.timers.has(requestId)) this.armErrorTimer(requestId);
+    const mode = this.timerModes.get(requestId);
+    if (mode === 'error') this.armErrorTimer(requestId);
+    else if (mode === 'completed') this.armCompletedTimer(requestId);
   }
 
   private clearErrorTimer(requestId: string): void {
@@ -490,11 +575,12 @@ export class NetworkCapturer {
     if (timer === undefined) return;
     clearTimeout(timer);
     this.timers.delete(requestId);
+    this.timerModes.delete(requestId);
   }
 
   private flushChain(
     requestId: string,
-    opts: { tabId?: number; errorsOnly?: boolean },
+    opts: { tabId?: number; errorsOnly?: boolean; completedOnly?: boolean },
   ): void {
     const chain = this.httpChains.get(requestId);
     if (!chain || chain.seenWhilePaused) return;
@@ -502,7 +588,12 @@ export class NetworkCapturer {
     for (let i = chain.hops.length - 1; i >= 0; i--) {
       const p = chain.hops[i]!;
       if (!canFlushHop(p, opts)) continue;
-      if (opts.errorsOnly) {
+      if (opts.completedOnly) {
+        if (p.completed) {
+          eligibleIndex = i;
+          break;
+        }
+      } else if (opts.errorsOnly) {
         if (!p.completed && p.hasResponse && isErrorStatus(p.status)) {
           eligibleIndex = i;
           break;
@@ -602,6 +693,7 @@ export class NetworkCapturer {
         p.completed.extra,
         p.redirected ? p.responseAt : undefined,
       );
+      if (!this.httpChains.has(requestId)) return;
     }
     if (
       !chain.hops.length &&
@@ -609,7 +701,16 @@ export class NetworkCapturer {
       !chain.responses.length &&
       !this.pending.has(requestId)
     ) {
+      this.clearErrorTimer(requestId);
       this.httpChains.delete(requestId);
+    } else if (
+      this.deps.flushCompletedAfterMs !== undefined &&
+      chain.hops[0]?.completed &&
+      chain.hops[0].hasExtraInfo &&
+      (!chain.hops[0].requestExtraReceived || !chain.hops[0].responseExtraReceived) &&
+      !this.timers.has(requestId)
+    ) {
+      this.armCompletedTimer(requestId);
     }
   }
 
@@ -622,10 +723,12 @@ export class NetworkCapturer {
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
-    if (!requestId) return;
+    if (!requestId || this.flushed.has(requestId)) return;
     const p = this.ensure(requestId);
     p.tabId = tabId;
     p.websocket = true;
+    p.hasSocketStart = true;
+    this.deps.recovery?.noteStart(tabId, requestId);
     p.method = 'GET';
     p.resourceType = 'WebSocket';
     const url = asString(params.url);
@@ -643,7 +746,11 @@ export class NetworkCapturer {
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
-    if (!requestId) return;
+    if (!requestId || this.flushed.has(requestId)) return;
+    if (this.deps.recovery && !this.pending.get(requestId)?.hasSocketStart) {
+      this.skipSocket(requestId);
+      return;
+    }
     const p = this.ensure(requestId);
     p.tabId = tabId;
     p.websocket = true;
@@ -653,6 +760,11 @@ export class NetworkCapturer {
     const response = asRecord(params.response);
     const opcode =
       response && typeof response.opcode === 'number' ? response.opcode : 0;
+    const ts = Math.max(0, Date.now() - this.deps.sessionStart());
+    if (this.deps.omitBodies) {
+      frames.push({ dir, opcode, ts });
+      return;
+    }
     const payload = (response && asString(response.payloadData)) ?? '';
     const settings = this.deps.getSettings();
     // Text frames only (opcode 1); binary frames are base64 and have no keys.
@@ -665,7 +777,6 @@ export class NetworkCapturer {
       text = text.slice(0, WS_FRAME_TEXT_CAP);
       truncated = true;
     }
-    const ts = Math.max(0, Date.now() - this.deps.sessionStart());
     const frame: WsFrame = { dir, opcode, ts, text };
     if (truncated) frame.truncated = true;
     frames.push(frame);
@@ -676,12 +787,48 @@ export class NetworkCapturer {
     params: Record<string, unknown>,
   ): void {
     const requestId = asString(params.requestId);
-    if (!requestId) return;
+    if (!requestId || this.flushed.has(requestId)) return;
     const p = this.pending.get(requestId);
-    if (!p) return;
+    if (!p) {
+      if (this.deps.recovery) this.skipSocket(requestId);
+      return;
+    }
+    if (this.deps.recovery && !p.hasSocketStart) {
+      this.skipSocket(requestId);
+      return;
+    }
     this.pending.delete(requestId);
     p.websocket = true;
     this.emitRequest(tabId, p, {});
+  }
+
+  private skipSocket(requestId: string): void {
+    this.clearRequestMaps(requestId);
+    this.flushed.add(requestId);
+    this.deps.recovery?.skipSocket(requestId);
+  }
+
+  private clearRequestMaps(requestId: string): void {
+    this.clearErrorTimer(requestId);
+    this.pending.delete(requestId);
+    this.httpChains.delete(requestId);
+  }
+
+  private takePendingHttpForRecovery(requestId: string): RecoveryHttpSnapshot | undefined {
+    const chain = this.httpChains.get(requestId);
+    if (!chain || chain.seenWhilePaused) return undefined;
+    const p = chain.hops.find(
+      (h) => h.websocket !== true && !h.hasRequestStart && !h.finishing,
+    );
+    if (!p) return undefined;
+    applyQueuedExtraInfo(p, chain);
+    this.clearRequestMaps(requestId);
+    this.flushed.add(requestId);
+    return toRecoveryHttp(
+      p.completed?.tabId ?? p.tabId ?? -1,
+      p,
+      p.completed?.extra ?? { responseBody: { present: false } },
+    );
   }
 
   // --------------------------------------------------------------------------
@@ -798,8 +945,25 @@ export class NetworkCapturer {
     p: PartialRequest,
     extra: RequestCompletion,
     at?: number,
-    fromFlush?: boolean,
+    fromFlush = false,
   ): void {
+    if (this.deps.recovery && !p.websocket && !p.hasRequestStart) {
+      const seenWhilePaused = Boolean(
+        this.httpChains.get(p.requestId)?.seenWhilePaused ||
+          (!fromFlush && this.deps.isPaused?.()),
+      );
+      const result = this.deps.recovery.fromHttp(
+        { ...toRecoveryHttp(tabId, p, extra), seenWhilePaused },
+        fromFlush,
+      );
+      if (!fromFlush) {
+        const chain = this.httpChains.get(p.requestId);
+        if (!chain || chain.hops.length === 0) this.clearRequestMaps(p.requestId);
+        if (result === 'settled') this.flushed.add(p.requestId);
+      }
+      return;
+    }
+    this.deps.recovery?.noteEmitted(tabId, p.requestId);
     const settings = this.deps.getSettings();
     const rules = settings.customRedaction;
     const redact = settings.redactionEnabled;
@@ -823,6 +987,8 @@ export class NetworkCapturer {
       requestHeaders,
       responseHeaders,
     };
+    const frame = p.frameOrigin ?? this.deps.frame?.();
+    if (frame) payload.frame = frame;
     if (p.resourceType) payload.resourceType = p.resourceType;
     if (p.status !== undefined) payload.status = p.status;
     if (p.statusText) payload.statusText = p.statusText;
@@ -830,22 +996,26 @@ export class NetworkCapturer {
     // When set, the full request body must be stored as an asset before emit.
     let storeRequestBody: { text: string; mime: string } | undefined;
     if (p.requestBodyText !== undefined) {
-      const { body, overflowText } = this.buildRequestBody(
-        p.requestBodyText,
-        p.reqHeaders,
-        reqContentType,
-        settings,
-      );
-      payload.requestBody = body;
-      if (
-        overflowText !== undefined &&
-        this.wantsFullApiBody(p, settings) &&
-        (body.originalSize ?? 0) <= this.assetCapFor(settings, true)
-      ) {
-        storeRequestBody = {
-          text: overflowText,
-          mime: reqContentType ?? 'application/octet-stream',
-        };
+      if (this.deps.omitBodies) {
+        payload.requestBody = { present: false };
+      } else {
+        const { body, overflowText } = this.buildRequestBody(
+          p.requestBodyText,
+          p.reqHeaders,
+          reqContentType,
+          settings,
+        );
+        payload.requestBody = body;
+        if (
+          overflowText !== undefined &&
+          this.wantsFullApiBody(p, settings) &&
+          (body.originalSize ?? 0) <= this.assetCapFor(settings, true)
+        ) {
+          storeRequestBody = {
+            text: overflowText,
+            mime: reqContentType ?? 'application/octet-stream',
+          };
+        }
       }
     }
     if (extra.responseBody) payload.responseBody = extra.responseBody;
@@ -980,6 +1150,28 @@ function mergeHeaders(
 
 function headersToArray(map: Record<string, string>): NetHeader[] {
   return Object.entries(map).map(([name, value]) => ({ name, value }));
+}
+
+function toRecoveryHttp(
+  tabId: number,
+  p: PartialRequest,
+  extra: RequestCompletion,
+): RecoveryHttpSnapshot {
+  return {
+    tabId,
+    requestId: p.requestId,
+    url: p.url,
+    resourceType: p.resourceType,
+    status: p.status,
+    statusText: p.statusText,
+    mime: p.mime,
+    respHeaders: p.respHeaders,
+    loaderId: p.loaderId,
+    failed: extra.failed,
+    failureReason: extra.failureReason,
+    frame: p.frameOrigin,
+    at: p.responseAt,
+  };
 }
 
 /** Case-insensitive header lookup over a name→value map. */

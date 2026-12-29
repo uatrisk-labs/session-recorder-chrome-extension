@@ -420,6 +420,26 @@ describe('buildOpenApiSpec', () => {
       'x=y',
     ]);
   });
+
+  it('skips partial iframe requests whose method is unknown', () => {
+    const partialOnly = netEvents((b) =>
+      b.net('UNKNOWN', 'https://pay.test/api/charge', { status: 500 }),
+    );
+    netPayload(partialOnly, 0).frame = 'https://pay.test';
+    netPayload(partialOnly, 0).partial = true;
+    expect(buildOpenApiSpec(partialOnly, noAssets)).toBeNull();
+
+    const mixed = netEvents((b) =>
+      b
+        .net('UNKNOWN', 'https://pay.test/api/charge', { status: 500 })
+        .net('POST', 'https://shop.test/api/order', { status: 200, resBody: '{"ok":true}' }),
+    );
+    netPayload(mixed, 0).frame = 'https://pay.test';
+    netPayload(mixed, 0).partial = true;
+    const result = buildOpenApiSpec(mixed, noAssets)!;
+    expect(result.endpointCount).toBe(1);
+    expect(Object.keys(result.spec.paths as Record<string, unknown>)).toEqual(['/api/order']);
+  });
 });
 
 describe('apiBodyAssetIds', () => {

@@ -36,6 +36,26 @@ recording:
 All of this is written to local browser storage. You can export a local ZIP or
 explicitly publish the selected report to Proofline or your Cloudflare Pages project.
 
+### Cross-site iframes
+
+For cross-site iframes (such as embedded payment or sign-in frames), the
+extension records console logs, uncaught exceptions, browser log entries, and
+network request metadata (method, redacted URL, status, and redacted headers)
+tagged with only the frame's origin (for example `https://pay.example.com`,
+never its path or query, or `unknown` when a frame has no `http`/`https`
+origin, such as a sandboxed iframe with opaque origin `null`). Request bodies, response bodies, and WebSocket message
+text from cross-site iframes are never read or stored — even when API-spec body
+capture is enabled. Only WebSocket frame direction, opcode, and timing are kept.
+Older console and error messages replayed when attaching to an iframe are
+dropped. When same-site iframes share a renderer process and replay a log entry,
+it (and any request recovered from it) is recorded only once; the `frame` of a
+replayed log entry is the first frame that reported it. If a failed frame
+request started before the recorder joined, it may be recovered from Chrome's
+network log entry or response metadata with `method: "UNKNOWN"` and
+`partial: true`, still without request, response, or WebSocket bodies. If a
+frame cannot be fully observed, a `session-note` warning records the gap (using
+only the frame origin, or "an embedded frame" if unknown).
+
 ## Redaction
 
 Redaction is on by default. For supported structured capture fields, the extension

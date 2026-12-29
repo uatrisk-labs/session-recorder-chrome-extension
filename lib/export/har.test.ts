@@ -207,4 +207,27 @@ describe('network.har in the export bundle', () => {
     const files = await buildBundle({ ...quiet, level: 'L0' });
     expect(harFile(files)).toBeUndefined();
   });
+
+  it('records iframe notes and keeps collapsed comments after the frame note', () => {
+    const { session, events } = new SessionBuilder()
+      .net('UNKNOWN', 'https://pay.test/charge', { status: 500 })
+      .net('GET', 'https://pay.test/poll', { status: 200 })
+      .net('GET', 'https://bank.test/ping', { status: 200 })
+      .build();
+    const partial = events[0]!.payload as NetRequestPayload;
+    partial.frame = 'https://pay.test';
+    partial.partial = true;
+    const collapsed = events[1]!.payload as NetRequestPayload;
+    collapsed.frame = 'https://pay.test';
+    collapsed.collapsed = { count: 2, statuses: [200], note: '2 more collapsed' };
+    const opaque = events[2]!.payload as NetRequestPayload;
+    opaque.frame = 'unknown';
+
+    const har = buildHar(session, events) as any;
+    expect(har.log.entries[0].comment).toBe('iframe https://pay.test, request details not captured');
+    expect(har.log.entries[1].comment).toBe(
+      'iframe https://pay.test Shown once for 2 similar requests (statuses: 200).',
+    );
+    expect(har.log.entries[2].comment).toBe('iframe (origin unknown)');
+  });
 });

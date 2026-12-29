@@ -340,6 +340,10 @@ export interface NetRequestPayload {
   collapsed?: { count: number; statuses: number[]; note?: string };
   /** Set by the trimmer when the body was reduced to a JSON shape summary. */
   bodyShape?: { request?: string; response?: string };
+  /** Origin of the cross-site iframe (e.g. `https://pay.example.com`); omitted for the main page. */
+  frame?: string;
+  /** True when a frame request started before the recorder joined (method, request headers and start time unknown). */
+  partial?: true;
 }
 
 export interface ConsolePayload {
@@ -350,6 +354,8 @@ export interface ConsolePayload {
   repeat?: number;
   stack?: string;
   source?: string; // url:line
+  /** Origin of the cross-site iframe (e.g. `https://pay.example.com`); omitted for the main page. */
+  frame?: string;
 }
 
 export interface ErrorPayload {
@@ -359,6 +365,8 @@ export interface ErrorPayload {
   linkedRequestId?: string;
   /** Consecutive-duplicate collapse count (set by the trimmer). */
   repeat?: number;
+  /** Origin of the cross-site iframe (e.g. `https://pay.example.com`); omitted for the main page. */
+  frame?: string;
 }
 
 export type ScreenshotTrigger =

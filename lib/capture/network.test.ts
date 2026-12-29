@@ -1747,4 +1747,25 @@ describe('NetworkCapturer responses without a known start', () => {
     cap.flushOpen();
     expect(emitted).toHaveLength(0);
   });
+
+  it('keeps an empty URL on the main page when a response without a known start finishes normally', async () => {
+    const { cap, emitted } = makeCapturer({
+      send: vi.fn(async () => ({ body: 'ok', base64Encoded: false })),
+    });
+    cap.handle(1, 'Network.responseReceived', {
+      requestId: 'main-no-start',
+      hasExtraInfo: false,
+      response: { url: 'https://app.example/should-not-fill', status: 200, headers: {} },
+    });
+    cap.handle(1, 'Network.loadingFinished', { requestId: 'main-no-start' });
+    await vi.runAllTimersAsync();
+
+    expect(emitted).toHaveLength(1);
+    expect(payloadOf(emitted[0]!)).toMatchObject({
+      requestId: 'main-no-start',
+      method: 'GET',
+      url: '',
+      status: 200,
+    });
+  });
 });

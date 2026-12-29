@@ -560,6 +560,169 @@ describe('Orchestrator single pause rule', () => {
     expect(harness.screenshotEvents).toHaveLength(1);
     expect(harness.screenshotEvents[0]!.id).toBe(saved[1]!.id);
   });
+
+  function attachFrame(
+    emitCdp: (method: string, params: Record<string, unknown>) => void,
+    sessionId: string,
+  ): (method: string, params: Record<string, unknown>) => void {
+    emitCdp('Target.attachedToTarget', {
+      sessionId,
+      targetInfo: { type: 'iframe', targetId: `t-${sessionId}`, url: 'https://pay.test/checkout' },
+    });
+    return (method: string, params: Record<string, unknown>) => {
+      const source = { tabId: 1, sessionId } as chrome.debugger.Debuggee;
+      for (const fn of harness.debuggerListeners) fn(source, method, params);
+    };
+  }
+
+  function emitFrameError(
+    emitCdp: (method: string, params: Record<string, unknown>) => void,
+    sessionId: string,
+    requestId: string,
+  ): void {
+    const emitFrame = attachFrame(emitCdp, sessionId);
+    emitFrame('Network.requestWillBeSent', {
+      requestId,
+      request: {
+        method: 'GET',
+        url: `https://pay.test/api/${requestId}`,
+        headers: {},
+      },
+      type: 'Fetch',
+    });
+    emitFrame('Network.responseReceived', {
+      requestId,
+      hasExtraInfo: true,
+      response: {
+        status: 500,
+        headers: {},
+      },
+      type: 'Fetch',
+    });
+    emitFrame('Network.loadingFinished', { requestId });
+  }
+
+  it('does not notify the screenshot scheduler when a completed iframe request blocked on ExtraInfo flushes during a pause', async () => {
+    const { dispatch, emitCdp } = await bootOrchestrator(
+      {},
+      { screenshotPolicy: 'key-moments' },
+    );
+
+    emitFrameError(emitCdp, 'frame-1', 'iframe-paused-500');
+    await dispatch({ kind: 'session/pause' });
+    expect(netRequests()).toHaveLength(0);
+
+    vi.advanceTimersByTime(6_000);
+
+    const saved = netRequests();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.payload).toMatchObject({
+      requestId: 'iframe-paused-500',
+      frame: 'https://pay.test',
+      status: 500,
+    });
+    expect(harness.screenshotEvents).toHaveLength(0);
+  });
+
+  it('does not notify the screenshot scheduler for an iframe request saved by a timer when not paused', async () => {
+    const { emitCdp } = await bootOrchestrator(
+      {},
+      { screenshotPolicy: 'key-moments' },
+    );
+
+    emitFrameError(emitCdp, 'frame-1', 'iframe-active-500');
+    await Promise.resolve();
+    expect(netRequests()).toHaveLength(0);
+
+    vi.advanceTimersByTime(6_000);
+
+    const saved = netRequests();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.payload).toMatchObject({
+      requestId: 'iframe-active-500',
+      frame: 'https://pay.test',
+      status: 500,
+    });
+    expect(harness.screenshotEvents).toHaveLength(0);
+  });
+
+  it('saves a pending iframe console message once when pausing immediately', async () => {
+    const { dispatch, emitCdp } = await bootOrchestrator();
+    const emitFrame = attachFrame(emitCdp, 'frame-con');
+    emitFrame('Runtime.consoleAPICalled', {
+      type: 'error',
+      timestamp: 1_700_000_000_000,
+      args: [{ type: 'string', value: 'frame log before pause' }],
+    });
+    await dispatch({ kind: 'session/pause' });
+
+    const consoles = harness.savedEvents.filter((e) => e.type === 'console');
+    expect(consoles).toHaveLength(1);
+    expect(consoles[0]!.payload).toMatchObject({
+      text: 'frame log before pause',
+      frame: 'https://pay.test',
+    });
+  });
+
+  it('saves an unfinished iframe 500 after 6 seconds in a pause, not at its start, without notifying the screenshot scheduler', async () => {
+    const { dispatch, emitCdp } = await bootOrchestrator(
+      {},
+      { screenshotPolicy: 'key-moments' },
+    );
+    const emitFrame = attachFrame(emitCdp, 'frame-500');
+    emitFrame('Network.requestWillBeSent', {
+      requestId: 'frame-unread-500',
+      request: { method: 'GET', url: 'https://pay.test/api/unread-500', headers: {} },
+      type: 'Fetch',
+    });
+    emitFrame('Network.responseReceived', {
+      requestId: 'frame-unread-500',
+      hasExtraInfo: false,
+      response: { status: 500, headers: {} },
+      type: 'Fetch',
+    });
+    await dispatch({ kind: 'session/pause' });
+    expect(netRequests()).toHaveLength(0);
+
+    vi.advanceTimersByTime(6_000);
+
+    const saved = netRequests();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.payload).toMatchObject({
+      requestId: 'frame-unread-500',
+      frame: 'https://pay.test',
+      status: 500,
+    });
+    expect(harness.screenshotEvents).toHaveLength(0);
+  });
+
+  it('saves a missing-start iframe 500 as partial after 6 seconds in a pause, not at its start, without notifying the screenshot scheduler', async () => {
+    const { dispatch, emitCdp } = await bootOrchestrator(
+      {},
+      { screenshotPolicy: 'key-moments' },
+    );
+    const emitFrame = attachFrame(emitCdp, 'frame-partial');
+    emitFrame('Network.responseReceived', {
+      requestId: 'frame-partial-500',
+      hasExtraInfo: false,
+      response: { url: 'https://pay.test/api/partial-500', status: 500, headers: {} },
+      type: 'Fetch',
+    });
+    await dispatch({ kind: 'session/pause' });
+    expect(netRequests()).toHaveLength(0);
+
+    vi.advanceTimersByTime(6_000);
+
+    const saved = netRequests();
+    expect(saved).toHaveLength(1);
+    expect(saved[0]!.payload).toMatchObject({
+      requestId: 'frame-partial-500',
+      frame: 'https://pay.test',
+      status: 500,
+      partial: true,
+    });
+    expect(harness.screenshotEvents).toHaveLength(0);
+  });
 });
 
 describe('Orchestrator stop without waiting', () => {
@@ -867,5 +1030,70 @@ describe('Orchestrator events after Stop', () => {
 
     expect(netRequests().map((e) => e.payload.requestId)).toEqual(['next-req']);
     expect(harness.savedEvents.filter((e) => e.type === 'click')).toHaveLength(1);
+  });
+
+  it('drops new cross-site iframe requests, console errors and exceptions after Stop while keeping a pre-stop unread 200', async () => {
+    const { dispatch, emitCdp } = await bootOrchestrator();
+    emitCdp('Target.attachedToTarget', {
+      sessionId: 'frame-stop',
+      targetInfo: { type: 'iframe', targetId: 't-frame-stop', url: 'https://pay.test/checkout' },
+    });
+    const emitFrame = (method: string, params: Record<string, unknown>) => {
+      const source = { tabId: 1, sessionId: 'frame-stop' } as chrome.debugger.Debuggee;
+      for (const fn of harness.debuggerListeners) fn(source, method, params);
+    };
+
+    emitFrame('Network.requestWillBeSent', {
+      requestId: 'frame-pre-200',
+      request: { method: 'GET', url: 'https://pay.test/pre-200', headers: {} },
+      type: 'Fetch',
+    });
+    emitFrame('Network.responseReceived', {
+      requestId: 'frame-pre-200',
+      hasExtraInfo: false,
+      response: { status: 200, headers: {} },
+      type: 'Fetch',
+    });
+
+    harness.videoStopDelayMs = 1_000;
+    const stopping = dispatch({ kind: 'session/stop' });
+    await vi.advanceTimersByTimeAsync(500);
+
+    emitFrame('Network.requestWillBeSent', {
+      requestId: 'frame-post-failed',
+      request: { method: 'GET', url: 'https://pay.test/post-failed', headers: {} },
+      type: 'Fetch',
+    });
+    emitFrame('Network.loadingFailed', {
+      requestId: 'frame-post-failed',
+      errorText: 'net::ERR_FAILED',
+    });
+    emitFrame('Network.requestWillBeSent', {
+      requestId: 'frame-post-500',
+      request: { method: 'GET', url: 'https://pay.test/post-500', headers: {} },
+      type: 'Fetch',
+    });
+    emitFrame('Network.responseReceived', {
+      requestId: 'frame-post-500',
+      hasExtraInfo: false,
+      response: { status: 500, headers: {} },
+      type: 'Fetch',
+    });
+    emitFrame('Runtime.consoleAPICalled', {
+      type: 'error',
+      timestamp: Date.now(),
+      args: [{ type: 'string', value: 'frame-post-console' }],
+    });
+    emitFrame('Runtime.exceptionThrown', {
+      timestamp: Date.now(),
+      exceptionDetails: { text: 'frame-post-exception' },
+    });
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    await stopping;
+
+    expect(netRequests().map((e) => e.payload.requestId)).toEqual(['frame-pre-200']);
+    expect(harness.savedEvents.filter((e) => e.type === 'console')).toHaveLength(0);
+    expect(harness.savedEvents.filter((e) => e.type === 'error')).toHaveLength(0);
   });
 });

@@ -247,7 +247,7 @@ export function buildOpenApiSpec(
     if (!isApiIsh(p)) continue;
     // Trimmer-collapsed markers carry no bodies and duplicate the first
     // request of their group; callers pass untrimmed events, but stay safe.
-    if (p.collapsed) continue;
+    if (p.collapsed || p.partial) continue;
     requestCount += 1;
 
     const { path, params } = templatePath(p.url);

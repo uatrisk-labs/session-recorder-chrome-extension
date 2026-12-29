@@ -69,6 +69,7 @@ import {
   updateSession,
 } from '@/lib/storage';
 import { DebuggerManager } from '@/lib/capture/debugger';
+import { FrameCaptureManager, nextFrameMinTimestamp } from '@/lib/capture/frames';
 import { NetworkCapturer } from '@/lib/capture/network';
 import { ConsoleCapturer } from '@/lib/capture/console';
 import { ScreenshotScheduler } from '@/lib/capture/screenshots';
@@ -182,6 +183,7 @@ class Orchestrator {
   private current: Session | null = null;
   private sessionStartEpoch = 0;
   private paused = false;
+  private frameMinTimestamp = 0;
   private micOn = false;
   private videoOn = false;
   private annotating = false;
@@ -226,6 +228,7 @@ class Orchestrator {
   private readonly dbg: DebuggerManager;
   private readonly network: NetworkCapturer;
   private readonly console: ConsoleCapturer;
+  private readonly frames: FrameCaptureManager;
   private readonly screenshots: ScreenshotScheduler;
   private readonly multitab: MultiTabTracker;
 
@@ -245,6 +248,14 @@ class Orchestrator {
       (raw) => this.recordEvent(raw),
       () => this.activeSettings(),
     );
+
+    this.frames = new FrameCaptureManager({
+      emit: (raw) => this.recordEvent(raw),
+      getSettings: () => this.activeSettings(),
+      sessionStart: () => this.sessionStartEpoch,
+      isPaused: () => this.paused || this.current?.status === 'stopping',
+      minTimestamp: () => this.frameMinTimestamp,
+    });
 
     this.screenshots = new ScreenshotScheduler({
       captureScreenshot: (tabId, quality) =>
@@ -273,11 +284,24 @@ class Orchestrator {
       if (this.current?.status === 'stopping' && !this.network.isOpen(params.requestId)) {
         return;
       }
+      this.frames.noteMainEvent(tabId, method, params);
       if (method.startsWith('Network.')) {
         this.network.handle(tabId, method, params);
       } else if (CONSOLE_METHODS.has(method)) {
         this.console.handle(tabId, method, params);
       }
+    });
+    this.dbg.onFrameAttach((tabId, sessionId, targetInfo) => {
+      this.frames.attach(tabId, sessionId, targetInfo);
+    });
+    this.dbg.onFrameDetach((_tabId, sessionId) => {
+      this.frames.detach(sessionId);
+    });
+    this.dbg.onFrameEvent((tabId, sessionId, method, params) => {
+      this.frames.handleEvent(tabId, sessionId, method, params);
+    });
+    this.dbg.onFrameGap((gap) => {
+      this.frames.reportGap(gap);
     });
     this.dbg.onDetach((tabId, reason) => this.onDebuggerDetach(tabId, reason));
 
@@ -451,6 +475,7 @@ class Orchestrator {
     this.lastStopped = null;
     this.sessionStartEpoch = now;
     this.paused = false;
+    this.frameMinTimestamp = now;
     this.micOn = false;
     this.videoOn = false;
     this.annotating = false;
@@ -462,6 +487,7 @@ class Orchestrator {
     this.writer = new EventWriter();
     this.network.reset();
     this.console.reset();
+    this.frames.reset();
     this.screenshots.reset();
 
     await createSession(session);
@@ -644,6 +670,7 @@ class Orchestrator {
     if (!session) return { ok: false };
 
     session.status = 'stopping';
+    this.frames.setStopping(true);
     this.broadcastState();
 
     // Don't trust the in-memory flags: rehydrate() forces micOn/videoOn off
@@ -661,12 +688,15 @@ class Orchestrator {
     }
 
     // Emit any still-open websockets (e.g. a chat socket) and unfinished HTTP
-    // responses before we detach and dispose the event writer.
+    // responses (main page + cross-site frames) before disposing the writer.
     this.network.flushOpen();
+    this.frames.flushAll();
 
     await this.writer?.flush().catch(() => {});
     this.writer?.dispose();
 
+    // Reset frames before detaching so frameDetach callbacks cannot emit into a disposed writer.
+    this.frames.reset();
     for (const t of this.dbg.attachedTabs()) {
       await this.dbg.detach(t).catch(() => {});
     }
@@ -696,6 +726,7 @@ class Orchestrator {
     this.lastStopped = session;
     this.writer = null;
     this.paused = false;
+    this.frameMinTimestamp = 0;
     this.micOn = false;
     this.videoOn = false;
     this.annotating = false;
@@ -725,6 +756,8 @@ class Orchestrator {
   private async pause(): Promise<{ ok: boolean }> {
     const session = this.current;
     if (!session) return { ok: false };
+    // Flush frame console buffers before pausing (they lack fromFlush).
+    this.frames.flushConsole();
     this.paused = true;
     await this.setPointing(false);
     session.status = 'paused';
@@ -744,6 +777,8 @@ class Orchestrator {
     const session = this.current;
     if (!session) return { ok: false };
     this.paused = false;
+    this.frameMinTimestamp = Date.now();
+    this.frames.flushPausedWarnings();
     session.status = 'recording';
     if (this.micOn) void this.sendToOffscreen({ kind: 'audio/resume' });
     if (this.videoOn) await this.resumeVideo();
@@ -794,6 +829,7 @@ class Orchestrator {
     if (!session) return;
 
     this.network.flushTab(tabId);
+    this.frames.flushTab(tabId);
 
     const info = session.tabs.find((t) => t.tabId === tabId);
     if (info) {
@@ -2111,6 +2147,7 @@ class Orchestrator {
       this.current = live;
       this.sessionStartEpoch = live.startedAt;
       this.paused = live.status === 'paused';
+      this.frameMinTimestamp = live.startedAt;
       this.micOn = false;
       // The offscreen doc survives SW restarts and may still be recording; its
       // next video/segment still lands correctly, but the UI shows video off
@@ -2126,9 +2163,14 @@ class Orchestrator {
       this.console.reset();
       this.screenshots.reset();
 
-      // Restore the timeline's problems, notes and counts from the recording.
-      // Events captured while this reads are merged rather than overwritten.
-      await this.feed.restore(() => getEvents(live.id));
+      // Restore the timeline's problems, notes and counts from the recording,
+      // and advance the frame replay floor past the newest stored event so
+      // Runtime.enable / Log.enable do not duplicate already-recorded entries.
+      await this.feed.restore(async () => {
+        const events = await getEvents(live.id);
+        this.frameMinTimestamp = nextFrameMinTimestamp(live.startedAt, events);
+        return events;
+      });
 
       const primary =
         live.tabs.find((t) => t.role === 'primary') ?? live.tabs[0];

@@ -288,4 +288,68 @@ describe('trimmer', () => {
       expect(Array.isArray(marker.payload.collapsed.statuses)).toBe(true);
     }
   });
+
+  it('keeps equal error and console messages from main page and iframe separate across L0-L3', () => {
+    const b = new SessionBuilder();
+    b.consoleLog('error', 'Duplicate console');
+    b.consoleLog('error', 'Duplicate console');
+    b.error('Duplicate error');
+    b.error('Duplicate error');
+    const { session, events } = b.build();
+    const consoleIndices = events.flatMap((e, i) => (e.type === 'console' ? [i] : []));
+    const errorIndices = events.flatMap((e, i) => (e.type === 'error' ? [i] : []));
+    const iframeConsole = events[consoleIndices[1]!];
+    if (iframeConsole?.type === 'console') {
+      iframeConsole.payload.frame = 'https://pay.test';
+    }
+    const iframeError = events[errorIndices[1]!];
+    if (iframeError?.type === 'error') {
+      iframeError.payload.frame = 'https://pay.test';
+    }
+    const ctx: TrimContext = { assetsById: new Map(), settings: session.settings };
+
+    for (const level of ['L0', 'L1', 'L2', 'L3'] as VerbosityLevel[]) {
+      const out = applyLevel(events, level, ctx);
+      const consoles = out.filter((e) => e.type === 'console');
+      const errors = out.filter((e) => e.type === 'error');
+      expect(consoles.map((e) => e.payload.frame), `console ${level}`).toEqual([
+        undefined,
+        'https://pay.test',
+      ]);
+      expect(errors.map((e) => e.payload.frame), `error ${level}`).toEqual([
+        undefined,
+        'https://pay.test',
+      ]);
+    }
+  });
+
+  it('collapses three main-page requests and three iframe requests into two separate groups at L2', () => {
+    const b = new SessionBuilder();
+    for (let i = 0; i < 3; i++) {
+      b.net('GET', 'https://api.example.com/api/items', { status: 200 });
+    }
+    for (let i = 0; i < 3; i++) {
+      b.net('GET', 'https://api.example.com/api/items', { status: 200 });
+    }
+    const { session, events } = b.build();
+    const nets = events.filter((e) => e.type === 'net-request');
+    for (const e of nets.slice(3)) {
+      e.payload.frame = 'https://pay.test';
+    }
+    const ctx: TrimContext = { assetsById: new Map(), settings: session.settings };
+    const out = applyLevel(events, 'L2', ctx).filter((e) => e.type === 'net-request');
+    const markers = out.filter((e) => e.payload.collapsed !== undefined);
+    expect(markers).toHaveLength(2);
+    expect(markers[0]!.payload.frame).toBeUndefined();
+    expect(markers[0]!.payload.collapsed).toMatchObject({
+      count: 2,
+      statuses: [200],
+      note: '2 more GET /api/items request(s) collapsed',
+    });
+    expect(markers[1]!.payload.frame).toBe('https://pay.test');
+    expect(markers[1]!.payload.collapsed).toMatchObject({
+      count: 2,
+      statuses: [200],
+    });
+  });
 });
