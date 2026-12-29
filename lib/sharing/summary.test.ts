@@ -198,14 +198,30 @@ describe('summary providers', () => {
     const evidence = summaryEvidence(data.session, data.events, []);
     const diagnostics = evidence.slice(evidence.indexOf('BACKGROUND DIAGNOSTICS'));
     expect(diagnostics).toContain('Same failure\n');
-    expect(diagnostics).toContain('Same failure [iframe https://pay.test]');
+    expect(diagnostics).toContain('[iframe https://pay.test] Same failure');
     expect(diagnostics).toContain('Same console\n');
-    expect(diagnostics).toContain('Same console [iframe https://pay.test]');
+    expect(diagnostics).toContain('[iframe https://pay.test] Same console');
     expect(diagnostics).toContain(
-      'UNKNOWN https://pay.test/charge: 500 [iframe https://pay.test, request details not captured]',
+      '[iframe https://pay.test, request details not captured] UNKNOWN https://pay.test/charge: 500',
     );
-    expect(diagnostics).toContain('Opaque failure [iframe (origin unknown)]');
+    expect(diagnostics).toContain('[iframe (origin unknown)] Opaque failure');
     expect(diagnostics).not.toContain('secret=1');
     expect(diagnostics).not.toContain('repeated 2 times');
+  });
+  it('keeps the source iframe on a 400-character error separate from the main-page duplicate', () => {
+    const longMsg = `Boom ${'x'.repeat(395)}`;
+    const builder = new SessionBuilder();
+    builder.error(longMsg);
+    builder.error(longMsg);
+    const data = builder.build();
+    const errs = data.events.filter((e) => e.type === 'error');
+    errs[1]!.payload.frame = 'https://pay.test';
+
+    const evidence = summaryEvidence(data.session, data.events, []);
+    const diagnostics = evidence.slice(evidence.indexOf('BACKGROUND DIAGNOSTICS'));
+    const lines = diagnostics.split('\n').slice(2);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).not.toContain('iframe');
+    expect(lines[1]).toContain('[iframe https://pay.test] Boom ');
   });
 });
