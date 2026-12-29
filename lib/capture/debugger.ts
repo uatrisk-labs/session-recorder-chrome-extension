@@ -107,7 +107,6 @@ export class DebuggerManager {
       for (const command of IFRAME_SEQUENCE) {
         this.sendBestEffort(tabId, command, p.sessionId as string);
       }
-      return;
     }
     for (const h of this.eventHandlers) {
       h(tabId, method, p, source.sessionId);

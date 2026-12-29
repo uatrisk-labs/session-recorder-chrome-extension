@@ -273,6 +273,10 @@ class Orchestrator {
   init(): void {
     // CDP fan-out: one shared listener in DebuggerManager, routed here.
     this.dbg.onEvent((tabId, method, params, sessionId) => {
+      if (method === 'Target.attachedToTarget') {
+        this.frames.attach(params.sessionId as string, sessionId ?? tabId);
+        return;
+      }
       if (method === 'Target.detachedFromTarget') {
         this.frames.detach(params.sessionId);
         return;
@@ -781,6 +785,7 @@ class Orchestrator {
     const session = this.current;
     if (!session) return;
 
+    this.frames.detach(tabId);
     const info = session.tabs.find((t) => t.tabId === tabId);
     if (info) {
       info.attached = false;

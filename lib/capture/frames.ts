@@ -21,6 +21,8 @@ export interface FrameDeps {
 }
 
 interface Frame {
+  /** Session of the iframe around this one, or the tab. */
+  parent: unknown;
   network: NetworkCapturer;
   console: ConsoleCapturer;
   /** Running requests and sockets that were seen from their start. Only these are recorded. */
@@ -37,6 +39,24 @@ const ENDED = /^Network\.(loadingFinished|loadingFailed|webSocketClosed)$/;
 
 /** Chrome keeps, and so replays, at most 1000 log entries per process. This covers several busy ones. */
 const MAX_SEEN_LOGS = 5000;
+
+/** The part of a URL after `#` can hold a token, and redaction keeps it. Cut it from every URL in an event. */
+function cutFragments(value: unknown, key?: string): unknown {
+  if (typeof value === 'string') {
+    if (key === 'url') return value.split('#', 1)[0];
+    return value.split('\n').map((line) => {
+      // A line of a stack trace ends with a line and column that are not part of the URL.
+      const position = /^\s+at /.test(line) ? /(:\d+:\d+)?\)?$/ : /$/;
+      return line.replace(/:\/\/[^\s"<>`]*/g, (url) => {
+        const hash = url.indexOf('#');
+        return hash < 0 ? url : url.slice(0, hash) + position.exec(url.slice(hash).slice(-20))![0];
+      });
+    }).join('\n');
+  }
+  if (Array.isArray(value)) return value.map((item) => cutFragments(item));
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, cutFragments(v, k)]));
+}
 
 export class FrameCapture {
   private readonly frames = new Map<string, Frame>();
@@ -58,8 +78,12 @@ export class FrameCapture {
   }
 
   /** Route an event from an iframe's debugger session. */
-  handle(tabId: number, sessionId: string, method: string, params: Params): void {
-    const frame = this.frames.get(sessionId) ?? this.add(sessionId);
+  handle(tabId: number, sessionId: string, method: string, event: Params): void {
+    // Content is never recorded: bodies and socket text can hold payment or sign-in data.
+    if (STREAMED.test(method)) return;
+    const frame = this.frames.get(sessionId) ?? this.attach(sessionId, tabId);
+    // The only way in, so no field of a recorded event can hold a URL fragment.
+    const params = cutFragments(event) as Params;
     if (method.startsWith('Network.')) {
       this.handleNetwork(tabId, frame, method, params);
       return;
@@ -71,21 +95,26 @@ export class FrameCapture {
     }
     const entry = (params.entry ?? {}) as Params;
     if (!(Number(entry.timestamp) >= this.deps.since()) || !this.noteLog(tabId, params)) return;
-    // Without its fragment, like the URL of a recorded request: a fragment can hold a token.
-    const url = (entry.url as string | undefined)?.split('#', 1)[0];
+    const url = entry.url as string | undefined;
     // The text of a failed request ("... status of 500") does not name its URL.
     // Redact it here: in free text, a URL is only recognized up to a character such as a quote.
     const { redactionEnabled, customRedaction } = this.deps.getSettings();
     const shown = url && redactionEnabled ? redactUrl(url, customRedaction) : url;
     const text = entry.networkRequestId && url ? `${entry.text} ${shown}` : entry.text;
-    frame.console.handle(tabId, method, { entry: { ...entry, url, text } });
+    frame.console.handle(tabId, method, { entry: { ...entry, text } });
   }
 
-  /** The iframe is gone: save its held console message and open sockets now, in this recording. */
-  detach(sessionId: unknown): void {
-    const frame = this.frames.get(sessionId as string);
+  /**
+   * An iframe or a whole tab is gone: save held console messages and open sockets now, in this
+   * recording. Chrome does not always report the iframes inside it, so they end here too.
+   */
+  detach(id: unknown): void {
+    for (const [sessionId, { parent }] of this.frames) {
+      if (parent === id) this.detach(sessionId);
+    }
+    const frame = this.frames.get(id as string);
     if (!frame) return;
-    this.frames.delete(sessionId as string);
+    this.frames.delete(id as string);
     frame.console.flush();
     frame.network.flushOpen();
   }
@@ -109,8 +138,6 @@ export class FrameCapture {
 
   private handleNetwork(tabId: number, { network, running }: Frame, method: string, params: Params): void {
     const id = params.requestId;
-    // Content is never recorded: bodies and socket text can hold payment or sign-in data.
-    if (STREAMED.test(method)) return;
     if (this.deps.paused()) {
       // Never save a request that was active in a pause. Ending it here also frees its data.
       if (running.delete(id)) network.handle(tabId, 'Network.loadingFailed', { requestId: id });
@@ -131,10 +158,12 @@ export class FrameCapture {
     if (ENDED.test(method)) running.delete(id);
   }
 
-  private add(sessionId: string): Frame {
+  /** An iframe was joined. `parent` is the session of the iframe around it, or the tab. */
+  attach(sessionId: string, parent: unknown): Frame {
     const { emit, getSettings, sessionStart, paused } = this.deps;
     const noBody = () => Promise.reject(new Error('Bodies of cross-site iframes are not captured.'));
     const frame: Frame = {
+      parent,
       network: new NetworkCapturer({
         send: noBody,
         storeBodyAsset: noBody,

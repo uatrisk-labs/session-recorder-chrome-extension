@@ -110,6 +110,35 @@ describe('FrameCapture', () => {
     expect(JSON.stringify(events)).not.toContain('SECRET');
   });
 
+  it.each([true, false])('never records a URL fragment from any field of an event (redaction: %s)', (redactionEnabled) => {
+    settings.redactionEnabled = redactionEnabled;
+    const url = "https://pay.test/a#code=SECRET':12:345678";
+    const stackTrace = { callFrames: [{ functionName: 'pay', url, lineNumber: 3, columnNumber: 5 }] };
+    const stack = `Error: at ${url}\n    at pay (${url}:3:5)`;
+    frames.handle(1, 'A', 'Runtime.consoleAPICalled', {
+      type: 'error',
+      timestamp: T0,
+      args: [{ type: 'object', description: stack }, { type: 'object', value: { nested: [url] } }],
+      stackTrace,
+    });
+    const thrown = { exception: { type: 'object', description: stack } };
+    frames.handle(1, 'A', 'Runtime.exceptionThrown', { timestamp: T0, exceptionDetails: { ...thrown, stackTrace } });
+    frames.handle(1, 'A', 'Runtime.exceptionThrown', { timestamp: T0, exceptionDetails: thrown });
+    frames.handle(1, 'A', 'Log.entryAdded', {
+      entry: { source: 'javascript', level: 'error', text: `Access to '${url}' was blocked`, args: [{ value: url }], stackTrace, timestamp: T0 },
+    });
+    net('A', 'webSocketCreated', { requestId: 'ws', url });
+    net('A', 'requestWillBeSent', { requestId: 'r', request: { url, method: 'GET', headers: {} }, documentURL: url });
+    net('A', 'loadingFailed', { requestId: 'r', errorText: `net::ERR_FAILED ${url}` });
+    frames.flushOpen();
+    settings.redactionEnabled = true;
+    expect(events).toHaveLength(6);
+    expect(JSON.stringify(events)).not.toMatch(/SECRET|345678/);
+    expect(events[0]!.payload).toMatchObject({ source: 'https://pay.test/a:3' });
+    // The line and column stay, both from call frames and from a stack in a text.
+    for (const event of events.slice(1, 3)) expect(event.payload).toMatchObject({ stack: '    at pay (https://pay.test/a:3:5)' });
+  });
+
   it('records an entry once when Chrome replays it to several iframes or after the main page', () => {
     frames.handle(1, 'A', 'Log.entryAdded', logEntry('1', 'https://pay.test/x'));
     frames.handle(1, 'B', 'Log.entryAdded', logEntry('1', 'https://pay.test/x'));
@@ -213,8 +242,13 @@ describe('FrameCapture', () => {
 
   it.each([
     ['the iframe goes away', () => frames.detach('A')],
+    ['the iframe around it goes away', () => frames.detach('outer')],
+    ['the debugger leaves the tab', () => frames.detach(1)],
     ['the recording stops', () => frames.flushOpen()],
   ])('saves a held console message when %s, and not in a later recording', (_when, end) => {
+    frames.attach('outer', 1);
+    frames.attach('A', 'outer');
+    frames.attach('other', 2);
     frames.handle(1, 'A', 'Runtime.consoleAPICalled', {
       type: 'error',
       timestamp: T0,
@@ -222,6 +256,7 @@ describe('FrameCapture', () => {
     });
     end();
     expect(events).toMatchObject([{ type: 'console', payload: { text: 'card declined' } }]);
+    expect((frames as unknown as { frames: Map<string, unknown> }).frames.has('other')).toBe(true);
     frames.reset();
     vi.advanceTimersByTime(5000);
     expect(events).toHaveLength(1);
@@ -275,6 +310,7 @@ describe('DebuggerManager iframes', () => {
     fire({ tabId: 1, sessionId: 'inner' }, 'Runtime.exceptionThrown', {});
     fire({ tabId: 1 }, 'Runtime.exceptionThrown', {});
     expect(seen).toEqual([
+      [1, 'Target.attachedToTarget', 'outer'],
       [1, 'Runtime.exceptionThrown', 'inner'],
       [1, 'Runtime.exceptionThrown', undefined],
     ]);
